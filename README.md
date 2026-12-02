@@ -1,5 +1,7 @@
 # hdslave Mystik
 
+> **Work in progress.**
+
 **A west-coast physical hand drum, Buchla-style vactrol low-pass gate, and 6-mode sequencer as a CLAP plug-in for the Akai MPC Sample.**
 
 <table>

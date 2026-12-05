@@ -68,6 +68,10 @@ struct Plugin
     const melodee_screen_host_t* hostScreen = nullptr;
     Screen screen { values, telemetry };
     RowBits outgoing, presses;
+    // What the plug-in tells the host on its own and the host refused (a full queue): a button's release, Regenerate's
+    // new Seed. A kept release goes first in the next process or flush, a kept value after that call's own events, at
+    // the value then (tellReports). Only the audio side touches it (the main thread in a flush while inactive).
+    RowBits reports;
     std::atomic<int> audition { -1 };
     std::atomic<uint64_t> pressedAt { 0 };
     bool valuesMoved = false;
@@ -120,12 +124,28 @@ bool pushValue (const clap_output_events* out, uint32_t time, clap_id id, double
     return out->try_push (out, &e.header);
 }
 
+// A report the host refused waits for its next call: ask for one, since a host may not run a sleeping instrument.
+// Never asked from an inactive flush with no output queue (keepReport).
+void askToReport (const Plugin& p)
+{
+    if (p.host == nullptr)
+        return;
+    if (p.active)
+    {
+        if (p.host->request_process != nullptr)
+            p.host->request_process (p.host);
+    }
+    else if (p.hostParams != nullptr && p.hostParams->request_flush != nullptr)
+        p.hostParams->request_flush (p.host);
+}
+
 // The values the page set, told to the host (its copy, its automation and its knobs follow). Retried if the queue is
 // full.
 void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
 {
     if (out == nullptr || ! p.outgoing.any())
         return;
+    bool refused = false;
     for (int w = 0; w < RowBits::words; ++w)
     {
         uint64_t rows = p.outgoing.word[w].exchange (0, std::memory_order_acquire);
@@ -134,9 +154,74 @@ void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
             const uint32_t row = (uint32_t) (w * 64 + __builtin_ctzll (rows));
             rows &= rows - 1;
             if (! pushValue (out, time, paramTable[row].id, p.values[row].load (std::memory_order_relaxed)))
-                p.outgoing.set (row);
+                p.outgoing.set (row), refused = true;
         }
     }
+    if (refused)
+        askToReport (p);
+}
+
+// A kept report's value: a button's release is 0; a value the plug-in set itself (Regenerate's Seed) is what it is now.
+// (This build sends every report recordable, flags 0, as it always has.)
+double reportValue (const Plugin& p, uint32_t row)
+{
+    return paramTable[row].kind == Kind::button ? 0.0 : (double) p.values[row].load (std::memory_order_relaxed);
+}
+
+// The momentary buttons' bits, a word of RowBits each: a kept release goes first in the next call, a kept value last.
+struct Rows { uint64_t word[RowBits::words]; };
+constexpr Rows buttonRowsOf()
+{
+    Rows r {};
+    for (uint32_t i = 0; i < paramCount; ++i)
+        if (paramTable[i].kind == Kind::button)
+            r.word[i >> 6] |= uint64_t (1) << (i & 63);
+    return r;
+}
+constexpr Rows buttonRows = buttonRowsOf();
+
+// A report the host refuses is kept for the next call, and the host asked for one. A flush with no output queue at all
+// asks for nothing while inactive: a host that answered with another such flush would loop. The next block, or the
+// next flush with a queue, sends it.
+void keepReport (Plugin& p, const clap_output_events* out, uint32_t row)
+{
+    p.reports.set (row);
+    if (out != nullptr || p.active)
+        askToReport (p);
+}
+
+// A button's release, sent at its press: 0, recordable. Refused, it is kept for the start of the next call. Sent, it
+// leaves a release still kept from an earlier press as it is: that one goes first in the next call, so each press has
+// its own release.
+void reportRelease (Plugin& p, const clap_output_events* out, uint32_t time, uint32_t row)
+{
+    if (! pushValue (out, time, paramTable[row].id, 0.0))
+        keepReport (p, out, row);
+}
+
+// The kept reports of one kind, sent again. The buttons' releases (always 0, never pressing again) go first in a call,
+// before its own events, so each comes before a later press's own. The values the plug-in set (the Seed) go last,
+// after the call's events, at the value then: a value the host sent in the call is answered with itself, never with
+// an older one it refused.
+void tellReports (Plugin& p, const clap_output_events* out, uint32_t time, bool releases)
+{
+    if (! p.reports.any())
+        return;
+    bool refused = false;
+    for (int w = 0; w < RowBits::words; ++w)
+    {
+        const uint64_t kind = releases ? buttonRows.word[w] : ~buttonRows.word[w];
+        uint64_t rows = p.reports.word[w].fetch_and (~kind, std::memory_order_acquire) & kind;
+        while (rows != 0)
+        {
+            const uint32_t row = (uint32_t) (w * 64 + __builtin_ctzll (rows));
+            rows &= rows - 1;
+            if (! pushValue (out, time, paramTable[row].id, reportValue (p, row)))
+                p.reports.set (row), refused = true;
+        }
+    }
+    if (refused && (out != nullptr || p.active))
+        askToReport (p);
 }
 
 // Parameters --------------------------------------------------------------------------------------------------
@@ -238,7 +323,7 @@ void handle (Plugin& p, const clap_event_header* e, const clap_output_events* ou
                 if (value >= 0.5f)
                 {
                     p.engine.press (info.id);
-                    pushValue (out, std::min (e->time, lastFrame), info.id, 0.0);
+                    reportRelease (p, out, std::min (e->time, lastFrame), (uint32_t) index);
                 }
                 p.values[index].store (0.0f, std::memory_order_relaxed);
                 p.applied[index] = 0.0f;
@@ -281,6 +366,7 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
     auto& p = of (plugin);
     const uint32_t count = in != nullptr ? in->size (in) : 0;
     bool changed = false;
+    tellReports (p, out, 0, true); // kept releases first, before this flush's own presses
     for (uint32_t i = 0; i < count; ++i)
     {
         const auto* e = in->get (in, i);
@@ -293,10 +379,16 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
             changed = true;
             continue;
         }
-        // Not active: only values are kept (buttons do nothing).
+        // Not active: only values are kept. A button's press does nothing, then or later, but reports itself released
+        // as it does when active, so the host's copy does not stay pressed.
         const auto* v = reinterpret_cast<const clap_event_param_value*> (e);
         const int index = paramIndex (v->param_id);
-        if (index >= 0 && paramTable[index].kind != Kind::button)
+        if (index >= 0 && paramTable[index].kind == Kind::button)
+        {
+            if (clampParam (paramTable[index], (float) v->value) >= 0.5f)
+                reportRelease (p, out, 0, (uint32_t) index);
+        }
+        else if (index >= 0)
         {
             const float value = clampParam (paramTable[index], (float) v->value);
             p.values[index].store (value, std::memory_order_relaxed);
@@ -307,6 +399,7 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
         }
     }
     tellHost (p, out, 0);
+    tellReports (p, out, 0, false);
     if (changed)
         requestPaint (p);
 }
@@ -554,6 +647,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
                 p.applied[i] = v, p.engine.set (paramTable[i].id, v), p.valuesMoved = true;
         }
     tellHost (p, process->out_events, 0);
+    tellReports (p, process->out_events, 0, true); // kept releases first, before this block's own presses
 
     // Events at the block's first frame, in their order of meaning: settings first (a setting sent with Play is in
     // place for what Play does), then the transport, then notes and the page's presses (what a note does depends
@@ -615,16 +709,20 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     for (; next < count; ++next) // events stamped past the block (a host's mistake): applied at its end
         handle (p, in->get (in, next), process->out_events, lastFrame);
 
-    // Regenerate's new Seed, told to the host like a knob turned.
+    // Regenerate's new Seed, told to the host like a knob turned (below). Refused, the next call sends the Seed it has
+    // then.
     float seedValue = 0.0f;
     if (p.engine.takeSeed (seedValue))
     {
         const int index = paramIndex (ParamId::seed);
         p.values[index].store (seedValue, std::memory_order_relaxed);
         p.applied[index] = seedValue;
-        pushValue (process->out_events, lastFrame, ParamId::seed, seedValue);
+        p.reports.set ((uint32_t) index);
         p.valuesMoved = true;
     }
+    // The kept values and the new Seed, after the block's own events, at its last frame, each at its value now: a value
+    // the host sent in this block is answered with itself, never with an older one the host refused.
+    tellReports (p, process->out_events, lastFrame, false);
     // The page: a strike, a step moved, or a value the host moved; it paces its own animation after that.
     const uint32_t strikes = p.engine.strikeCount();
     const int place = p.engine.place();

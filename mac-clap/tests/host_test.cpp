@@ -1,6 +1,7 @@
 #include <clap/clap.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,6 +45,7 @@ struct StrictHostCtx
     int presetLoadedCalls = 0;
     int stateDirtyCalls = 0;
     int callbackRequests = 0;
+    int processRequests = 0;
     clap_id openGesture = CLAP_INVALID_ID;
     uint32_t lastOutTime = 0;
     int bareParamValues = 0;
@@ -119,7 +121,11 @@ const void* CLAP_ABI hostGetExtension (const clap_host_t* h, const char* id)
     return nullptr;
 }
 void CLAP_ABI hostRequestRestart (const clap_host_t* h) { checkHostPtr (h, "host.request_restart"); }
-void CLAP_ABI hostRequestProcess (const clap_host_t* h) { checkHostPtr (h, "host.request_process"); }
+void CLAP_ABI hostRequestProcess (const clap_host_t* h)
+{
+    checkHostPtr (h, "host.request_process");
+    ++static_cast<StrictHostCtx*> (h->host_data)->processRequests;
+}
 void CLAP_ABI hostRequestCallback (const clap_host_t* h)
 {
     checkHostPtr (h, "host.request_callback");
@@ -207,6 +213,372 @@ void writePpm (const std::string& path, const uint32_t* argb, int w, int h)
     std::fclose (f);
 }
 
+// Reports the host refuses, and presses flushed while inactive. hdslaveOS takes every output event and never flushes a
+// plug-in's parameters; a desktop host may refuse a value when its queue is full and may flush while inactive.
+
+// Parameter values in, for a block or a flush.
+struct ParamEvents
+{
+    std::vector<clap_event_param_value_t> list;
+    clap_input_events_t in { this, size, get };
+    ParamEvents() = default;
+    ParamEvents (const ParamEvents&) = delete;
+    void add (uint32_t time, clap_id id, double value)
+    {
+        clap_event_param_value_t e {};
+        e.header = { sizeof (e), time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0 };
+        e.param_id = id;
+        e.note_id = e.port_index = e.channel = e.key = -1;
+        e.value = value;
+        list.push_back (e);
+    }
+    static uint32_t CLAP_ABI size (const clap_input_events_t* l) { return uint32_t (static_cast<const ParamEvents*> (l->ctx)->list.size()); }
+    static const clap_event_header_t* CLAP_ABI get (const clap_input_events_t* l, uint32_t i)
+    {
+        return &static_cast<const ParamEvents*> (l->ctx)->list[i].header;
+    }
+};
+
+// The values a host received. `refused` is a parameter whose events (its gestures and values) find the queue full.
+struct ReportOut
+{
+    clap_id refused = CLAP_INVALID_ID;
+    int refusals = -1; // that many of `refused`'s events refused (-1: every one)
+    std::vector<std::pair<clap_id, double>> values;
+    std::vector<uint32_t> times; // each value's frame in its call
+    clap_output_events_t out { this, push };
+    ReportOut() = default;
+    ReportOut (const ReportOut&) = delete;
+    static bool CLAP_ABI push (const clap_output_events_t* list, const clap_event_header_t* h)
+    {
+        auto* self = static_cast<ReportOut*> (list->ctx);
+        if (h->space_id != CLAP_CORE_EVENT_SPACE_ID)
+            return true;
+        auto refuse = [self] (clap_id id) {
+            if (id != self->refused || self->refusals == 0)
+                return false;
+            self->refusals -= self->refusals > 0;
+            return true;
+        };
+        if (h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN || h->type == CLAP_EVENT_PARAM_GESTURE_END)
+            return ! refuse (reinterpret_cast<const clap_event_param_gesture_t*> (h)->param_id);
+        if (h->type == CLAP_EVENT_PARAM_VALUE)
+        {
+            const auto* v = reinterpret_cast<const clap_event_param_value_t*> (h);
+            if (refuse (v->param_id))
+                return false;
+            self->values.push_back ({ v->param_id, v->value });
+            self->times.push_back (h->time);
+        }
+        return true;
+    }
+    int count (clap_id id) const
+    {
+        int n = 0;
+        for (const auto& v : values) n += v.first == id;
+        return n;
+    }
+    // The last value sent for `id`, or SIZE_MAX.
+    size_t last (clap_id id) const
+    {
+        size_t at = SIZE_MAX;
+        for (size_t i = 0; i < values.size(); ++i)
+            if (values[i].first == id) at = i;
+        return at;
+    }
+    int count (clap_id id, double value) const
+    {
+        int n = 0;
+        for (const auto& v : values) n += v.first == id && v.second == value;
+        return n;
+    }
+};
+
+// One bundle instance on its own strict host, active and processing.
+struct ReportInstance
+{
+    StrictHostCtx ctx {};
+    clap_host_t host { CLAP_VERSION, &ctx, "hdslave-strict-host", "hdslave", "", "1.0.0",
+                       hostGetExtension, hostRequestRestart, hostRequestProcess, hostRequestCallback };
+    const clap_plugin_t* plug = nullptr;
+    const clap_plugin_params_t* params = nullptr;
+    bool active = false;
+    int64_t steady = 0;
+
+    ReportInstance (const clap_plugin_factory_t* f, const char* id)
+    {
+        ctx.expectedHost = &host;
+        plug = f->create_plugin (f, &host, id);
+        if (plug && plug->init (plug))
+            params = static_cast<const clap_plugin_params_t*> (plug->get_extension (plug, CLAP_EXT_PARAMS));
+        activate();
+    }
+    ReportInstance (const ReportInstance&) = delete;
+    ~ReportInstance()
+    {
+        deactivate();
+        if (plug) plug->destroy (plug);
+    }
+    bool ok() const { return plug && params && active; }
+    bool activate()
+    {
+        if (plug && ! active)
+            active = plug->activate (plug, 48000.0, 1, 512) && plug->start_processing (plug);
+        return active;
+    }
+    void deactivate()
+    {
+        if (plug && active)
+        {
+            plug->stop_processing (plug);
+            plug->deactivate (plug);
+            active = false;
+        }
+    }
+    clap_id id (const char* name) const
+    {
+        for (uint32_t i = 0; params && i < params->count (plug); ++i)
+        {
+            clap_param_info_t info {};
+            if (params->get_info (plug, i, &info) && std::strcmp (info.name, name) == 0)
+                return info.id;
+        }
+        std::fprintf (stderr, "FAIL: no parameter named %s\n", name);
+        return CLAP_INVALID_ID;
+    }
+    double value (clap_id id) const
+    {
+        double v = -1.0;
+        params->get_value (plug, id, &v);
+        return v;
+    }
+    void block (ParamEvents& in, ReportOut* out)
+    {
+        float l[128] {}, r[128] {};
+        float* outs[2] = { l, r };
+        clap_audio_buffer_t buffer { outs, nullptr, 2, 0, 0 };
+        clap_process_t proc {};
+        proc.steady_time = steady;
+        steady += 128;
+        proc.frames_count = 128;
+        proc.audio_outputs = &buffer;
+        proc.audio_outputs_count = 1;
+        proc.in_events = &in.in;
+        proc.out_events = out ? &out->out : nullptr;
+        plug->process (plug, &proc);
+    }
+    void block (ReportOut* out)
+    {
+        ParamEvents none;
+        block (none, out);
+    }
+    void flush (ParamEvents& in, ReportOut* out) { params->flush (plug, &in.in, out ? &out->out : nullptr); }
+    void flush (ReportOut* out)
+    {
+        ParamEvents none;
+        flush (none, out);
+    }
+};
+
+bool testReports (const clap_plugin_factory_t* factory, const char* pluginId)
+{
+    int failed = 0;
+#define RCHECK(c) do { if (! (c)) { ++failed; std::fprintf (stderr, "FAIL: %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+    // Regenerate's automatic release, refused (in a block, a flush, or a flush with no queue at all), is kept: the
+    // plug-in asks to be run again and sends it once at the next call. Resending it never presses again.
+    for (int first = 0; first < 3; ++first)
+    {
+        ReportInstance a (factory, pluginId);
+        RCHECK (a.ok());
+        if (! a.ok()) return false;
+        const clap_id button = a.id ("Regenerate"), seed = a.id ("Seed");
+        ReportOut out;
+        out.refused = button;
+        ParamEvents press;
+        press.add (first == 0 ? 17 : 0, button, 1.0);
+        const int before = a.ctx.processRequests;
+        if (first == 0)
+            a.block (press, &out);
+        else
+            a.flush (press, first == 1 ? &out : nullptr);
+        RCHECK (a.ctx.processRequests > before);
+        a.block (&out); // takes the new Seed (a flush's press shows in the next block); the release is still refused
+        const double newSeed = a.value (seed);
+        out.refused = CLAP_INVALID_ID;
+        a.flush (&out);
+        a.flush (&out);
+        RCHECK (out.count (button, 0.0) == 1 && out.count (button) == 1);
+        a.block (&out);
+        RCHECK (a.value (button) == 0.0 && a.value (seed) == newSeed);
+    }
+
+    // A press flushed while inactive does nothing, then or later, but reports the button released, so a host's copy
+    // never stays pressed; refused, the release asks for another flush. A value under 0.5 is no press.
+    for (bool refuse : { false, true })
+    {
+        ReportInstance a (factory, pluginId);
+        RCHECK (a.ok());
+        if (! a.ok()) return false;
+        const clap_id button = a.id ("Regenerate"), seed = a.id ("Seed");
+        ParamEvents setSeed;
+        setSeed.add (0, seed, 1234.0);
+        a.block (setSeed, nullptr);
+        a.deactivate();
+        ReportOut out;
+        ParamEvents low;
+        low.add (0, button, 0.25);
+        a.flush (low, &out);
+        RCHECK (out.values.empty());
+        if (refuse)
+            out.refused = button;
+        ParamEvents press;
+        press.add (0, button, 1.0);
+        const int before = a.ctx.flushRequests;
+        a.flush (press, &out);
+        if (refuse)
+        {
+            RCHECK (a.ctx.flushRequests > before);
+            out.refused = CLAP_INVALID_ID;
+            a.flush (&out);
+        }
+        RCHECK (out.count (button, 0.0) == 1 && out.count (button) == 1);
+        RCHECK (a.value (button) == 0.0 && a.value (seed) == 1234.0);
+        RCHECK (a.activate());
+        a.block (&out);
+        a.block (&out);
+        RCHECK (a.value (seed) == 1234.0 && out.count (button) == 1);
+    }
+
+    // An inactive flush with no output queue keeps a pending release for later and asks for no flush from inside it: a
+    // host that answered with another such flush would loop.
+    {
+        ReportInstance a (factory, pluginId);
+        RCHECK (a.ok());
+        if (! a.ok()) return false;
+        const clap_id button = a.id ("Regenerate");
+        ReportOut out;
+        out.refused = button;
+        ParamEvents press;
+        press.add (0, button, 1.0);
+        a.block (press, &out);
+        a.deactivate();
+        const int before = a.ctx.flushRequests;
+        a.flush (nullptr);
+        a.flush (nullptr);
+        a.flush (press, nullptr);
+        RCHECK (a.ctx.flushRequests == before);
+        out.refused = CLAP_INVALID_ID;
+        a.flush (&out);
+        RCHECK (out.count (button, 0.0) == 1 && out.count (button) == 1);
+    }
+
+    // Regenerate's new Seed, refused, is kept: the plug-in asks to be run again and sends the Seed it has then (the
+    // latest of two presses), once, from a block or an inactive flush.
+    for (bool inFlush : { false, true })
+    {
+        ReportInstance a (factory, pluginId);
+        RCHECK (a.ok());
+        if (! a.ok()) return false;
+        const clap_id button = a.id ("Regenerate"), seed = a.id ("Seed");
+        ReportOut out;
+        out.refused = seed;
+        ParamEvents press, later;
+        press.add (0, button, 1.0);
+        later.add (5, button, 1.0);
+        const int before = a.ctx.processRequests;
+        a.block (press, &out);
+        RCHECK (a.ctx.processRequests > before);
+        const double firstSeed = a.value (seed);
+        a.block (later, &out);
+        const double latest = a.value (seed);
+        RCHECK (latest != firstSeed);
+        out.refused = CLAP_INVALID_ID;
+        if (inFlush)
+        {
+            a.deactivate();
+            a.flush (&out);
+        }
+        else
+        {
+            a.block (&out);
+            a.block (&out);
+        }
+        RCHECK (out.count (seed, latest) == 1 && out.count (seed) == 1);
+    }
+
+    // A Seed still waiting is sent after the block's own events, at its last frame, at the value then: a value the host
+    // sends for it in the next block (here at frame 0) is answered with itself, never with the plug-in's older one. A
+    // release still waiting goes first in the next block, at frame 0, before that block's own presses: each press has
+    // its own release, in order, and a press's release never clears an older one.
+    {
+        ReportInstance a (factory, pluginId);
+        RCHECK (a.ok());
+        if (! a.ok()) return false;
+        const clap_id button = a.id ("Regenerate"), seed = a.id ("Seed");
+        ReportOut out;
+        out.refused = seed;
+        ParamEvents press, hostSeed;
+        press.add (0, button, 1.0);
+        hostSeed.add (0, seed, 1234.0);
+        a.block (press, &out);
+        RCHECK (a.value (seed) != 1234.0);
+        out.refused = CLAP_INVALID_ID;
+        a.block (hostSeed, &out);
+        RCHECK (a.value (seed) == 1234.0);
+        const size_t last = out.last (seed);
+        RCHECK (last != SIZE_MAX && out.values[last].second == 1234.0 && out.times[last] == 127);
+    }
+    // Block N: a press at frame 5, its release refused (and again at the block's end). Block N+1, with room: a press at
+    // frame 3. The host hears N's release at 0, then N+1's at 3, and nothing else for the button.
+    {
+        ReportInstance a (factory, pluginId);
+        RCHECK (a.ok());
+        if (! a.ok()) return false;
+        const clap_id button = a.id ("Regenerate");
+        ReportOut full, room;
+        full.refused = button;
+        ParamEvents pressAt5, pressAt3;
+        pressAt5.add (5, button, 1.0);
+        pressAt3.add (3, button, 1.0);
+        a.block (pressAt5, &full);
+        RCHECK (full.count (button) == 0);
+        a.block (pressAt3, &room);
+        std::vector<uint32_t> heard;
+        for (size_t i = 0; i < room.values.size(); ++i)
+            if (room.values[i].first == button)
+            {
+                heard.push_back (room.times[i]);
+                RCHECK (room.values[i].second == 0.0);
+            }
+        RCHECK ((heard == std::vector<uint32_t> { 0, 3 }));
+        RCHECK (a.value (button) == 0.0);
+    }
+    // The kept release refused again at N+1's start while that block's own release at 3 goes through: the older one is
+    // still kept and goes first in N+2. Two presses, two releases.
+    {
+        ReportInstance a (factory, pluginId);
+        RCHECK (a.ok());
+        if (! a.ok()) return false;
+        const clap_id button = a.id ("Regenerate");
+        ReportOut out, next;
+        out.refused = button;
+        ParamEvents pressAt5, pressAt3;
+        pressAt5.add (5, button, 1.0);
+        pressAt3.add (3, button, 1.0);
+        a.block (pressAt5, &out);
+        out.refusals = 1;
+        a.block (pressAt3, &out);
+        RCHECK (out.count (button, 0.0) == 1);
+        a.block (&next);
+        RCHECK (next.count (button, 0.0) == 1 && next.count (button) == 1 && next.times[0] == 0);
+    }
+#undef RCHECK
+    if (failed == 0)
+        std::printf ("PASS  refused reports and inactive presses\n");
+    return failed == 0;
+}
+
 std::string resolveBinaryPath (const std::string& clapPath, std::string& baseOut)
 {
     size_t slash = clapPath.find_last_of ("/\\");
@@ -258,6 +630,8 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
     }
 
     const auto* desc = factory->get_plugin_descriptor (factory, 0);
+    if (!testReports (factory, desc->id))
+        return false;
     StrictHostCtx ctx {};
     clap_host_t host { CLAP_VERSION, &ctx, "hdslave-strict-host", "hdslave", "", "1.0.0",
                        hostGetExtension, hostRequestRestart, hostRequestProcess, hostRequestCallback };

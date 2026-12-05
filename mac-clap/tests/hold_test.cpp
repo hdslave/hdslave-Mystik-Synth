@@ -572,6 +572,90 @@ void testClockEdges()
 }
 } // namespace
 
+// A value the page set (Push on PLAY, as the panel's PLAY orb sends it, stops the sequencer) that the host refuses asks
+// to be run again, or flushed while inactive, so a host that puts the instrument to sleep still hears it; then it is
+// sent once. hdslaveOS takes every output event; a desktop host may refuse one when its queue is full.
+int pageProcessRequests = 0, pageFlushRequests = 0;
+const clap_host_params pageHostParams { [] (const clap_host*, clap_param_rescan_flags) {}, [] (const clap_host*, clap_id, clap_param_clear_flags) {},
+                                        [] (const clap_host*) { ++pageFlushRequests; } };
+const clap_host pageHost {
+    CLAP_VERSION, nullptr, "Mystik page report test", "tests", "", "1",
+    [] (const clap_host*, const char* id) -> const void* { return std::strcmp (id, CLAP_EXT_PARAMS) == 0 ? &pageHostParams : nullptr; },
+    [] (const clap_host*) {}, [] (const clap_host*) { ++pageProcessRequests; }, [] (const clap_host*) {},
+};
+
+void testPageReportRetry()
+{
+    for (bool active : { true, false })
+    {
+        const clap_plugin* plugin = factory->create_plugin (factory, &pageHost, factory->get_plugin_descriptor (factory, 0)->id);
+        CHECK (plugin != nullptr && plugin->init (plugin));
+        const auto* params = static_cast<const clap_plugin_params*> (plugin->get_extension (plugin, CLAP_EXT_PARAMS));
+        const auto* screen = static_cast<const melodee_screen_t*> (plugin->get_extension (plugin, MELODEE_SCREEN_CLAP));
+        CHECK (params != nullptr && screen != nullptr);
+        clap_id seqOn = CLAP_INVALID_ID;
+        for (uint32_t i = 0; i < params->count (plugin); ++i)
+        {
+            clap_param_info info {};
+            if (params->get_info (plugin, i, &info) && std::strcmp (info.name, "Sequencer") == 0)
+                seqOn = info.id;
+        }
+        if (active)
+            CHECK (plugin->activate (plugin, 48000.0, 1, 4096) && plugin->start_processing (plugin));
+        const melodee_screen_input_t push { MELODEE_SCREEN_PUSH, 0, 0 };
+        CHECK (screen->input (plugin, &push));
+        double v = -1.0;
+        CHECK (params->get_value (plugin, seqOn, &v) && v == 0.0);
+
+        struct Sent { clap_id id, refused; int count; } sent { seqOn, seqOn, 0 };
+        clap_output_events out { &sent, [] (const clap_output_events* l, const clap_event_header* h) {
+            auto* self = static_cast<Sent*> (l->ctx);
+            if (h->space_id != CLAP_CORE_EVENT_SPACE_ID || h->type != CLAP_EVENT_PARAM_VALUE)
+                return true;
+            const auto* e = reinterpret_cast<const clap_event_param_value*> (h);
+            if (e->param_id == self->refused)
+                return false;
+            self->count += e->param_id == self->id && e->value == 0.0;
+            return true;
+        } };
+        clap_input_events none { nullptr, [] (const clap_input_events*) { return 0u; },
+                                 [] (const clap_input_events*, uint32_t) -> const clap_event_header* { return nullptr; } };
+        auto call = [&] {
+            if (! active)
+            {
+                params->flush (plugin, &none, &out);
+                return;
+            }
+            float l[128] {}, r[128] {};
+            float* outs[2] = { l, r };
+            clap_audio_buffer buffer {};
+            buffer.data32 = outs;
+            buffer.channel_count = 2;
+            clap_process p {};
+            p.frames_count = 128;
+            p.audio_outputs = &buffer;
+            p.audio_outputs_count = 1;
+            p.in_events = &none;
+            p.out_events = &out;
+            CHECK (plugin->process (plugin, &p) != CLAP_PROCESS_ERROR);
+        };
+        const int processBefore = pageProcessRequests, flushesBefore = pageFlushRequests;
+        call();
+        CHECK (active ? pageProcessRequests > processBefore : pageFlushRequests > flushesBefore);
+        CHECK (sent.count == 0);
+        sent.refused = CLAP_INVALID_ID;
+        call();
+        call();
+        CHECK (sent.count == 1);
+        if (active)
+        {
+            plugin->stop_processing (plugin);
+            plugin->deactivate (plugin);
+        }
+        plugin->destroy (plugin);
+    }
+}
+
 int main()
 {
     if (! hdslave_inner_clap_entry.init ("hold_test"))
@@ -593,6 +677,9 @@ int main()
     const int before4 = failures;
     testClockEdges();
     std::printf ("clock edges  %s\n", failures > before4 ? "FAILED" : "ok");
+    const int before5 = failures;
+    testPageReportRetry();
+    std::printf ("page report  %s\n", failures > before5 ? "FAILED" : "ok");
     hdslave_inner_clap_entry.deinit();
     std::printf ("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

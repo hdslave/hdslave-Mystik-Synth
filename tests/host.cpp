@@ -96,16 +96,26 @@ struct OutEvents
 {
     std::vector<std::pair<clap_id, double>> values;
     std::vector<uint32_t> flags; // the header flags of each value, in step
+    std::vector<uint32_t> times; // and its frame in its call
+    clap_id refused = CLAP_INVALID_ID; // a full queue for this parameter's values: try_push says no
+    int refusals = -1;                 // that many times (-1: every time)
     clap_output_events out { this, [] (const clap_output_events* o, const clap_event_header* h) {
         if (h->space_id == CLAP_CORE_EVENT_SPACE_ID && h->type == CLAP_EVENT_PARAM_VALUE)
         {
             const auto* v = reinterpret_cast<const clap_event_param_value*> (h);
             auto* self = static_cast<OutEvents*> (o->ctx);
+            if (v->param_id == self->refused && self->refusals != 0)
+            {
+                self->refusals -= self->refusals > 0;
+                return false;
+            }
             self->values.push_back ({ v->param_id, v->value });
             self->flags.push_back (h->flags);
+            self->times.push_back (h->time);
         }
         return true;
     } };
+    size_t count (clap_id id, double value) const { return (size_t) std::count (values.begin(), values.end(), std::pair<clap_id, double> { id, value }); }
 };
 
 struct Transport
@@ -2394,6 +2404,265 @@ void testRegenerate()
     CHECK (notRecorded);
 }
 
+// 0.4.1: none of these can happen in hdslaveOS or Melodee, which take every output event and never flush a plug-in's
+// parameters. A desktop host may refuse a report when its queue is full, and may flush while the plug-in is inactive.
+Transport stoppedAt (uint64_t) { return stopped(); }
+void deactivate (Instance& a) { a.plugin->stop_processing (a.plugin), a.plugin->deactivate (a.plugin); }
+void reactivate (Instance& a)
+{
+    CHECK (a.plugin->activate (a.plugin, a.rate, 1, 4096));
+    CHECK (a.plugin->start_processing (a.plugin));
+}
+
+// Regenerate's automatic release, refused (in a block, in a flush, or a flush with no queue at all), is kept: the
+// plug-in asks to be run again and sends it at the next call, once, recordable as before (flags 0), at that call's
+// first frame. Resending it never presses again.
+void testButtonReleaseRetry()
+{
+    enum class First { process, flush, noOutput };
+    for (auto first : { First::process, First::flush, First::noOutput })
+    {
+        Instance a;
+        const auto button = a.id ("Regenerate");
+        OutEvents out;
+        out.refused = button;
+        std::vector<float> l, r;
+        const int before = processRequests;
+        if (first == First::process)
+            a.render (128, 128, l, r, stoppedAt, [&] (uint64_t, uint32_t, Events& e) { e.param (17, button, 1.0); }, &out);
+        else
+        {
+            Events press;
+            press.param (0, button, 1.0);
+            a.params->flush (a.plugin, &press.in, first == First::noOutput ? nullptr : &out.out);
+        }
+        CHECK (processRequests > before);
+        // A block takes the new Seed (a flush's press shows in the next block); the release is still refused.
+        a.render (128, 128, l, r, stoppedAt, {}, &out);
+        const double seed = a.value ("Seed");
+        out.refused = CLAP_INVALID_ID;
+        Events none;
+        a.params->flush (a.plugin, &none.in, &out.out);
+        a.params->flush (a.plugin, &none.in, &out.out);
+        CHECK (out.count (button, 0.0) == 1);
+        for (size_t i = 0; i < out.values.size(); ++i)
+            if (out.values[i].first == button)
+                CHECK (out.flags[i] == 0 && out.times[i] == 0);
+        a.render (128, 128, l, r, stoppedAt, {}, &out);
+        CHECK (a.value ("Regenerate") == 0.0 && a.value ("Seed") == seed);
+    }
+}
+
+// A Regenerate press flushed while inactive still does nothing, then or later, but reports the button released, as an
+// active one does, so a host's copy never stays pressed. Refused, the release asks for another flush. A value under
+// 0.5 is no press and reports nothing.
+void testInactiveButtonRelease()
+{
+    for (bool refuse : { false, true })
+    {
+        Instance a;
+        a.setup ({ { "Seed", 1234.0 } });
+        const auto button = a.id ("Regenerate");
+        deactivate (a);
+        OutEvents out;
+        Events low;
+        low.param (0, button, 0.25);
+        a.params->flush (a.plugin, &low.in, &out.out);
+        CHECK (out.values.empty());
+        if (refuse)
+            out.refused = button;
+        Events press;
+        press.param (0, button, 1.0);
+        const int before = flushes;
+        a.params->flush (a.plugin, &press.in, &out.out);
+        if (refuse)
+        {
+            CHECK (flushes > before);
+            out.refused = CLAP_INVALID_ID;
+            Events none;
+            a.params->flush (a.plugin, &none.in, &out.out);
+        }
+        CHECK (out.count (button, 0.0) == 1);
+        for (size_t i = 0; i < out.values.size(); ++i)
+            if (out.values[i].first == button)
+                CHECK (out.flags[i] == 0 && out.times[i] == 0);
+        CHECK (a.value ("Regenerate") == 0.0 && a.value ("Seed") == 1234.0);
+        reactivate (a);
+        std::vector<float> l, r;
+        a.render (256, 128, l, r, stoppedAt, {}, &out);
+        CHECK (a.value ("Seed") == 1234.0);
+        CHECK (out.count (button, 0.0) == 1);
+    }
+}
+
+// An inactive flush with no output queue keeps a pending report for later and asks for no flush from inside it: a
+// host that answered with another such flush would loop.
+void testNullFlushNoLoop()
+{
+    Instance a;
+    const auto button = a.id ("Regenerate");
+    OutEvents out;
+    out.refused = button;
+    std::vector<float> l, r;
+    a.render (128, 128, l, r, stoppedAt, [&] (uint64_t, uint32_t, Events& e) { e.param (0, button, 1.0); }, &out);
+    deactivate (a);
+    const int before = flushes;
+    Events none;
+    a.params->flush (a.plugin, &none.in, nullptr);
+    a.params->flush (a.plugin, &none.in, nullptr);
+    Events press;
+    press.param (0, button, 1.0);
+    a.params->flush (a.plugin, &press.in, nullptr);
+    CHECK (flushes == before);
+    out.refused = CLAP_INVALID_ID;
+    a.params->flush (a.plugin, &none.in, &out.out);
+    CHECK (out.count (button, 0.0) == 1);
+    reactivate (a);
+}
+
+// Regenerate's new Seed, refused, is kept: the plug-in asks to be run again and sends the Seed it has then (the
+// latest of two presses), once, still not the player's automation to record (DONT_RECORD). A flush sends it too.
+void testSeedReportRetry()
+{
+    for (bool inFlush : { false, true })
+    {
+        Instance a;
+        const auto button = a.id ("Regenerate"), seed = a.id ("Seed");
+        OutEvents out;
+        out.refused = seed;
+        std::vector<float> l, r;
+        const int before = processRequests;
+        a.render (128, 128, l, r, stoppedAt, [&] (uint64_t, uint32_t, Events& e) { e.param (0, button, 1.0); }, &out);
+        CHECK (processRequests > before);
+        const double first = a.value ("Seed");
+        a.render (128, 128, l, r, stoppedAt, [&] (uint64_t, uint32_t, Events& e) { e.param (5, button, 1.0); }, &out);
+        const double latest = a.value ("Seed");
+        CHECK (latest != first);
+        out.refused = CLAP_INVALID_ID;
+        Events none;
+        if (inFlush)
+        {
+            deactivate (a);
+            a.params->flush (a.plugin, &none.in, &out.out);
+        }
+        else
+            a.render (256, 128, l, r, stoppedAt, {}, &out);
+        size_t told = 0;
+        for (size_t i = 0; i < out.values.size(); ++i)
+            if (out.values[i].first == seed)
+            {
+                ++told;
+                CHECK (out.values[i].second == latest && out.flags[i] == CLAP_EVENT_DONT_RECORD);
+            }
+        CHECK (told == 1);
+        if (inFlush)
+            reactivate (a);
+    }
+}
+
+// A Seed still waiting is sent after the block's own events, at its last frame, at the value then: a value the host
+// sends for it in the next block (here at frame 0) is answered with itself, never with the plug-in's older one, so the
+// host's copy and the plug-in's agree. A release still waiting goes first in the next block, at frame 0, before that
+// block's own presses: each press has its own release, in order, and a press's release never clears an older one.
+void testReportAfterHostValue()
+{
+    {
+        Instance a;
+        const auto button = a.id ("Regenerate"), seed = a.id ("Seed");
+        OutEvents out;
+        out.refused = seed;
+        std::vector<float> l, r;
+        a.render (128, 128, l, r, stoppedAt, [&] (uint64_t, uint32_t, Events& e) { e.param (0, button, 1.0); }, &out);
+        CHECK (a.value ("Seed") != 1234.0);
+        out.refused = CLAP_INVALID_ID;
+        a.render (128, 128, l, r, stoppedAt, [&] (uint64_t, uint32_t, Events& e) { e.param (0, seed, 1234.0); }, &out);
+        CHECK (a.value ("Seed") == 1234.0);
+        size_t last = out.values.size();
+        for (size_t i = 0; i < out.values.size(); ++i)
+            if (out.values[i].first == seed)
+                last = i;
+        CHECK (last < out.values.size());
+        if (last < out.values.size())
+            CHECK (out.values[last].second == 1234.0 && out.flags[last] == CLAP_EVENT_DONT_RECORD && out.times[last] == 127);
+    }
+    // Block N: a press at frame 5, its release refused (and again at the block's end). Block N+1, with room: a press at
+    // frame 3. The host hears N's release at 0, then N+1's at 3, and nothing else for the button.
+    {
+        Instance a;
+        const auto button = a.id ("Regenerate");
+        OutEvents full, room;
+        full.refused = button;
+        std::vector<float> l, r;
+        a.render (128, 128, l, r, stoppedAt, [&] (uint64_t, uint32_t, Events& e) { e.param (5, button, 1.0); }, &full);
+        CHECK (full.count (button, 0.0) == 0);
+        a.render (128, 128, l, r, stoppedAt, [&] (uint64_t, uint32_t, Events& e) { e.param (3, button, 1.0); }, &room);
+        std::vector<uint32_t> heard;
+        for (size_t i = 0; i < room.values.size(); ++i)
+            if (room.values[i].first == button)
+            {
+                heard.push_back (room.times[i]);
+                CHECK (room.values[i].second == 0.0 && room.flags[i] == 0);
+            }
+        CHECK ((heard == std::vector<uint32_t> { 0, 3 }));
+        CHECK (std::is_sorted (room.times.begin(), room.times.end()) && (room.times.empty() || room.times.back() <= 127));
+        CHECK (a.value ("Regenerate") == 0.0);
+    }
+    // The kept release refused again at N+1's start while that block's own release at 3 goes through: the older one is
+    // still kept and goes first in N+2. Two presses, two releases.
+    {
+        Instance a;
+        const auto button = a.id ("Regenerate");
+        OutEvents out;
+        out.refused = button;
+        std::vector<float> l, r;
+        a.render (128, 128, l, r, stoppedAt, [&] (uint64_t, uint32_t, Events& e) { e.param (5, button, 1.0); }, &out);
+        out.refusals = 1;
+        a.render (128, 128, l, r, stoppedAt, [&] (uint64_t, uint32_t, Events& e) { e.param (3, button, 1.0); }, &out);
+        CHECK (out.count (button, 0.0) == 1);
+        OutEvents next;
+        a.render (128, 128, l, r, stoppedAt, {}, &next);
+        CHECK (next.count (button, 0.0) == 1 && next.times.size() >= 1 && next.times[0] == 0);
+    }
+}
+
+// A value the page set (Push on PLAY stops the sequencer) that the host refuses asks to be run again, or flushed while
+// inactive, so a host that puts the instrument to sleep still hears it; then it is sent once, recordable.
+void testScreenReportRetry()
+{
+    for (bool active : { true, false })
+    {
+        Instance a;
+        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+        const auto seqOn = a.id ("Sequencer");
+        if (! active)
+            deactivate (a);
+        const melodee_screen_input_t push { MELODEE_SCREEN_PUSH, 0, 0 };
+        CHECK (screen->input (a.plugin, &push));
+        CHECK (a.value ("Sequencer") == 0.0);
+        OutEvents out;
+        out.refused = seqOn;
+        std::vector<float> l, r;
+        Events none;
+        const int processBefore = processRequests, flushesBefore = flushes;
+        if (active)
+            a.render (128, 128, l, r, stoppedAt, {}, &out);
+        else
+            a.params->flush (a.plugin, &none.in, &out.out);
+        CHECK (active ? processRequests > processBefore : flushes > flushesBefore);
+        out.refused = CLAP_INVALID_ID;
+        if (active)
+            a.render (128, 128, l, r, stoppedAt, {}, &out);
+        else
+            a.params->flush (a.plugin, &none.in, &out.out);
+        CHECK (out.count (seqOn, 0.0) == 1);
+        for (size_t i = 0; i < out.values.size(); ++i)
+            if (out.values[i].first == seqOn)
+                CHECK (out.flags[i] == 0);
+        if (! active)
+            reactivate (a);
+    }
+}
+
 // The echo's loop high-passes at 20 Hz: at Repeats 97 % with Absorb 100 % (a loop gain just over 1 at DC) the folded
 // Acid Gate's offset and rumble die away instead of building up for ever.
 void testEchoDc()
@@ -3067,6 +3336,12 @@ int main (int argc, char** argv)
     run ("gateends", testGateEnds);
     run ("clockedges", testClockEdges);
     run ("regenerate", testRegenerate);
+    run ("releaseretry", testButtonReleaseRetry);
+    run ("inactivepress", testInactiveButtonRelease);
+    run ("nullflush", testNullFlushNoLoop);
+    run ("seedretry", testSeedReportRetry);
+    run ("pageretry", testScreenReportRetry);
+    run ("afterhost", testReportAfterHostValue);
     run ("echo-dc", testEchoDc);
     run ("wrap", testWrap);
     run ("framezero", testFrameZero);

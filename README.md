@@ -40,7 +40,7 @@ Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melo
 - **Cost**: about 91,000 instructions a 128-frame block playing (1.9 % of one of the MPC's cores), 2,000 stopped;
   a page frame about 380,000 instructions in the PLAY benchmark, redrawing only what moved.
 
-Version 0.4.0. Not yet run on the MPC itself: tested in Melodee's own CLAP host and screen tool (see Testing); the
+Version 0.4.1. Not yet run on the MPC itself: tested in Melodee's own CLAP host and screen tool (see Testing); the
 pads' drum map and banks (0.4) have not been tried on the device either.
 
 ## Donate
@@ -247,7 +247,7 @@ Built and tested in Melodee's build image (Debian bookworm, g++ 12) in the Colim
     tools/bench.sh           # instructions a block (callgrind): worst, acid, typical, stopped, a page frame
     ./build.sh fingerprint-update   # only after a change meant to change the sound
 
-- `tests/host.cpp` (1,001,395 checks): the drum map in the binary (16 pads, keys 36-51, named Step 1-16), the description, every parameter's text both ways (a step's Pitch by its note's
+- `tests/host.cpp` (1,001,530 checks): the drum map in the binary (16 pads, keys 36-51, named Step 1-16), the description, every parameter's text both ways (a step's Pitch by its note's
   name too), state (a 0.1 state keeping Human at 0, a newer version refused), presets, the gate held
   to the 292's response at seven settings, the vactrol's timing, steps to the sample (swing too), every sequencer mode,
   stop and Play again, a loop the host tells a block late sounding as one told on time in Turing, Brownian and
@@ -276,7 +276,13 @@ Built and tested in Melodee's build image (Debian bookworm, g++ 12) in the Colim
   the sequence left as it was, Turing's register too, every bank's pads playing bank A's steps an octave up a bank
   and transposing nothing, D three octaves up and keys past it held there, Notes: Steps alike, Pitch's and Strokes'
   keys with the sequencer off as before 0.4, two pads on a frame, on/on/off, a pad on Play's frame, Hold while the sequence plays, a pad's roll
-  giving way to the next step, CC 120/123 storms and chokes, block sizes), Regenerate, the echo's loop shedding DC,
+  giving way to the next step, CC 120/123 storms and chokes, block sizes), Regenerate (for desktop hosts, which may
+  refuse an output event when their queue is full and flush an inactive plug-in: a refused release sent first in the
+  next call, before that call's own presses (one release a press, in order; a later press's release never clearing
+  it), a refused new Seed after the call's own events (a Seed the host sends there is answered with itself, not the
+  older one), each with its flags, the release never pressing again; a press flushed while inactive doing
+  nothing but reporting its release; an inactive flush with no output queue asking for no flush; a page value refused
+  asking to be run again), the echo's loop shedding DC,
   extreme settings at 44.1, 48 and 96 kHz, and the page (its pictures in `build/`).
 - `tests/fingerprint.cpp`: a hash of every output sample over 52 scenarios (each preset, each mode, keys, MIDI, rates,
   the transport, random settings, the step pads stopped and playing, the banks, block sizes). 0.4.0 moved 9 and added

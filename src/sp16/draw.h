@@ -289,7 +289,8 @@ inline void Panel::graph (Canvas c) const
         std::fill_n (samples, missing, 0.f);
         for (int j = missing; j < 1024; ++j)
         {
-            samples[j] = tel.scope[(start + j) % Telemetry::scopeSize].load (std::memory_order_relaxed);
+            const float sample = tel.scope[(start + j) % Telemetry::scopeSize].load (std::memory_order_relaxed);
+            samples[j] = std::isfinite (sample) ? sample : 0.f; // the trace's integer heights need a finite peak
             peak = std::max (peak, std::fabs (samples[j]));
         }
         const float gain = (r.h / 2 - 4) / peak;

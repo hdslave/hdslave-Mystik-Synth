@@ -64,13 +64,18 @@ void commitInput (Plugin& p, unsigned previous)
     {
         ui.visible.store (false, std::memory_order_release);
         ui.cancel();
+        commitInput (p, ui.current()); // a drag's END goes to the host now
         ui.pixels.reset();
         return;
     }
     ui.w = width;
     ui.h = height;
     ui.pixels.reset (new (std::nothrow) uint32_t[sp16::width * sp16::height]);
-    if (!ui.pixels) return;
+    if (!ui.pixels)
+    {
+        ui.visible.store (false, std::memory_order_release);
+        return;
+    }
     ui.dirty = true;
     ui.visible.store (true, std::memory_order_release);
     suggest (p);

@@ -463,6 +463,16 @@ int main (int argc, char** argv)
         if (i == 0 || i == 1) CHECK (animated);
         if (i == 2 || i == 5) CHECK (!animated);
     }
+    // An invalid size while a drag is open ends the gesture at once.
+    tab (0);
+    CHECK (screen->touch (p, 0, 236, 160) && screen->touch (p, 1, 300, 120));
+    render (64, false);
+    CHECK (! events.closed());
+    const unsigned flushesBefore = flushes;
+    screen->on_open (p, 0, 285);
+    CHECK (flushes > flushesBefore);
+    render (64, false);
+    CHECK (events.closed());
     screen->on_close (p);
     for (int w : {0, 780})
     {

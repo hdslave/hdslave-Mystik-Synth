@@ -85,9 +85,10 @@ $(OUT)/sp16/%: tests/%.cpp tests/png.h $(SP16_DEPS)
 # The QEMU instruction markers need stable guest addresses.
 $(OUT)/sp16/sp16-bench: SP16_COMMON += -no-pie
 $(OUT)/sp16/sp16-events: SP16_COMMON += -pthread
-sp16-test: sp16 $(OUT)/sp16/sp16-events $(OUT)/sp16/panel $(OUT)/sp16/fingerprint $(OUT)/sp16/sp16-math
+sp16-test: sp16 $(OUT)/sp16/sp16-events $(OUT)/sp16/panel $(OUT)/sp16/fingerprint $(OUT)/sp16/sp16-math $(OUT)/sp16/sp16-cache
 	sp16-check-glibc $(OUT)/Mystik-sp16.clap
 	$(SP16_RUN) $(OUT)/sp16/sp16-math
+	$(SP16_RUN) $(OUT)/sp16/sp16-cache
 	$(SP16_RUN) $(OUT)/sp16/sp16-events $(OUT)/Mystik-sp16.clap
 	$(SP16_RUN) $(OUT)/sp16/panel $(OUT)/Mystik-sp16.clap $(OUT)/sp16
 	$(SP16_RUN) $(OUT)/sp16/fingerprint $(OUT)/Mystik-sp16.clap tests/fingerprint-sp16.txt > $(OUT)/sp16/render.txt

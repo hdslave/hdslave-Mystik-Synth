@@ -420,10 +420,16 @@ private:
 #ifdef MYSTIK_SP16
         // Rolls and repeated notes often share all ten decay coefficients.
         // Only the exponential decays are reused. Each hit still gets its
-        // own excitation, position, detune, accent and pitch.
-        if (dampedBody == &b && dampedStroke == &s && dampedRing == knobs.ring)
+        // own excitation, position, detune, accent and pitch. Like the strike
+        // duration, they are never reused across an FPSCR rounding change.
+#if defined(__arm__)
+        const bool nearest = neonMode();
+#else
+        constexpr bool nearest = true;
+#endif
+        if (nearest && dampedBody == &b && dampedStroke == &s && dampedRing == knobs.ring)
             return;
-        dampedBody = &b;
+        dampedBody = nearest ? &b : nullptr;
         dampedStroke = &s;
         dampedRing = knobs.ring;
 #endif
@@ -666,12 +672,18 @@ private:
         driftDepth = 0.6f * knobs.drift * knobs.drift;
 #ifdef MYSTIK_SP16
         // A Timbre or Position sweep does not change these time constants.
-        // Compare with the last calculation, including after a rate change.
-        if (timeRate != fs || lastDecay != knobs.decay || lastGlide != knobs.glide)
+        // Compare with the last calculation, including after a rate change,
+        // and never reuse them across an FPSCR rounding change.
+#if defined(__arm__)
+        const bool nearest = neonMode();
+#else
+        constexpr bool nearest = true;
+#endif
+        if (! nearest || timeRate != fs || lastDecay != knobs.decay || lastGlide != knobs.glide)
 #endif
         {
 #ifdef MYSTIK_SP16
-            timeRate = fs;
+            timeRate = nearest ? fs : 0;
             lastDecay = knobs.decay;
             lastGlide = knobs.glide;
 #endif

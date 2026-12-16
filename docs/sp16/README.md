@@ -1,6 +1,6 @@
 # hdslave Mystik for SP-16
 
-**0.4.1-sp16.13** · Hand drum, complex oscillator and six-mode sequencer
+**0.4.1-sp16.14** · Hand drum, complex oscillator and six-mode sequencer
 
 Unzip the SP-16 package at the root of your plug-in USB stick. The instrument lives at
 `Plugins/Mystik.clap`. In DriftOS, load **hdslave Mystik** on a plug-in track and open its panel.
@@ -45,10 +45,10 @@ Lift your finger to change axes.
 | Chance | Drag to set the step probability from 0 to 100 percent. |
 
 The encoders follow the selected column with Pitch, Trig, Stroke, Chance, Gate and Swing.
+DriftOS 0.0.6-alpha and newer restore the selected step's encoders after a track switch.
 On older DriftOS builds, check the knob labels after switching tracks. If they show PLAY while
 STEPS is open, tap another step, wait for its knob labels, then select the step you want.
-Tapping a step also plays it. DriftOS builds with the repeated encoder page fix in
-`16f4c343` restore the selected step automatically.
+Tapping a step also plays it.
 
 STEPS always shows the stored pattern. A generator can play a different rhythm or pitch.
 

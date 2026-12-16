@@ -17,7 +17,7 @@
 
 ## SP-16 touchscreen edition
 
-[**Mystik 0.4.1-sp16.13** · Install and play](docs/sp16/README.md)
+[**Mystik 0.4.1-sp16.14** · Install and play](docs/sp16/README.md)
 
 [![SP-16 PLAY with gesture pad and live waveform](docs/sp16/play.webp)](docs/sp16/README.md)
 [![SP-16 STEPS with four directly editable lanes](docs/sp16/steps.webp)](docs/sp16/README.md)
@@ -272,11 +272,24 @@ with the new one. It exchanges saved states in both directions, plays changing p
 across 64-frame and shorter blocks, and compares the pixels and dirty rectangles of 240 renders.
 The second pass compares 532,480 stereo frames with block lengths from 1 to 64,
 sample rates of 32, 44.1 and 48 kHz and all four ARM rounding modes.
+The rounding-mode results come from QEMU with the toolchain's glibc 2.13 sysroot. Its `rintf`
+rounds to nearest in every mode, as the ARM `roundIntegral` shortcut does. That is why
+`sp16-math` passes in all four modes. A unit's own `libm` may follow the FPSCR mode instead, so
+results in the three non-default modes are not proven for the unit. DriftOS always runs
+round-to-nearest.
 For comparisons across an intentional redesign such as sp16.7 to sp16.8, use
 `make sp16-audio-parity BASELINE=/path/to/previous.clap`. It reports how many
 images changed and still checks audio, presets, host redraw requests and dirty bounds.
 
 #### SP-16 performance and compatibility
+
+Version 0.4.1-sp16.14 fixes four rare cases found in review. None changes the sound in
+round-to-nearest, which DriftOS always uses.
+- The strike damping and the voice's time constants are no longer reused after the host
+  changes the FPSCR rounding mode. The strike duration already followed this rule.
+- Opening the panel at an invalid size during a drag now ends the host's gesture at once.
+- A failed allocation on re-open now hides the panel instead of leaving it marked visible.
+- The scope ignores non-finite samples instead of converting them to screen heights.
 
 Version 0.4.1-sp16.13 smooths both edges of the grin and tapers its shadow
 at the corners. The original tilt, eyes and silver reflections stay in place.
@@ -505,6 +518,7 @@ Unit binary SHA-256 values
 - sp16.11 `46c1a9de1c581f4b69ec7ceb5b6f0d81dcbb14c7c5d8b0b3d554e3df8389e0d0`
 - sp16.12 `312f9d266c477eae9a88d18d6aa001df307e295a65d75821059192d4d15e961a`
 - sp16.13 `05bcc2bc71e8124e6c2d5d2495a53bd18866f50c0ba6c5be21185d90c6c6bdb7`
+- sp16.14 `35a869ec38308a0ecf43bb173cc44329651946d4870a3338db7b90a946739feb`
 
 #### Packaging
 
@@ -514,8 +528,8 @@ on the desktop. The ZIP installs only the instrument and its documentation.
 
 ```sh
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$KIT/build-unit/conformance/sp16plugins-check" --unit -j 2 --timeout 1800 build/Mystik-sp16.clap
-tools/package-sp16.sh "$KIT" build/Mystik-sp16.clap build/Mystik-0.4.1-sp16.13.zip
-"$KIT/build/conformance/sp16plugins-check" --zip build/Mystik-0.4.1-sp16.13.zip
+tools/package-sp16.sh "$KIT" build/Mystik-sp16.clap build/Mystik-0.4.1-sp16.14.zip
+"$KIT/build/conformance/sp16plugins-check" --zip build/Mystik-0.4.1-sp16.14.zip
 ```
 
 For the Linux desktop host, `make sp16-preview` builds the same interface for the

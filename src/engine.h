@@ -49,6 +49,19 @@ struct SeqState
 };
 
 // For the screen: what the audio thread last did, in atomics (relaxed: a torn frame of the scope is harmless).
+#ifdef MYSTIK_SP16
+// Only the scope and the current indicators are drawn on this screen.
+// Keep the indicators together, separate from the waveform samples.
+struct alignas (32) Telemetry
+{
+    static constexpr int scopeSize = 2048;
+    std::atomic<float> light { 0.0f };
+    std::atomic<int> place { -1 };
+    std::atomic<uint32_t> turing { 0 }, cells { 0 }, scopeAt { 0 }, scopeFrames { 0 };
+    alignas (32) std::atomic<float> scope[scopeSize];
+    Telemetry() { for (auto& s : scope) s.store (0.0f, std::memory_order_relaxed); }
+};
+#else
 struct Telemetry
 {
     static constexpr int scopeSize = 2048, lightSize = 128, history = 16;
@@ -69,6 +82,24 @@ struct Telemetry
         for (auto& g : generations) g.store (0, std::memory_order_relaxed);
     }
 };
+#endif
+
+#ifdef MYSTIK_SP16
+// The gate follows a key, but a choke can address one particular strike,
+// even after key-up. Sequencer hits and auditions have no note address.
+struct StrikeSource
+{
+    int32_t id = -1;
+    int16_t channel = -1, key = -1;
+
+    bool matches (StrikeSource target) const
+    {
+        return key >= 0 && (target.key < 0 || key == target.key)
+               && (target.channel < 0 || channel == target.channel)
+               && (target.id < 0 || id == target.id);
+    }
+};
+#endif
 
 class Engine
 {
@@ -89,6 +120,11 @@ public:
 
     void reset()
     {
+#ifdef MYSTIK_SP16
+        sounding = pendingPad = {};
+        scopeWrite = scopeZeros = 0;
+        shownPlace = -1;
+#endif
         voice.reset();
         fx.reset();
         playing = fresh = false;
@@ -157,17 +193,29 @@ public:
     // accent; a rest, or a step Chance or Density would drop, plays too), 12 semitones up a bank, and moves the
     // sequence not at all. With it off, keys play the drum as Notes says: Steps as the pads do, Pitch and Strokes each
     // key as 0.3 played it (Pitch: the key from C3).
+#ifdef MYSTIK_SP16
+    // The two-argument MIDI path has no CLAP address. Keep its strikes
+    // distinct from a CLAP note whose host supplied the anonymous ID -1.
+    void noteOn (int key, float velocity, int32_t id = -2, int16_t channel = 0)
+    {
+        const StrikeSource source { id, channel, (int16_t) key };
+#else
     void noteOn (int key, float velocity)
     {
+        const int source = key;
+#endif
         if (isPad (key))
         {
             // Played when its frame's audio starts, after whatever else came on that frame (knobs, the transport,
             // keys): of two pads on one frame the louder plays, once (on a tie the later), and a step the sequence
             // plays on that frame wins.
             forget (key);
-            remember (key);
+            remember (source);
             if (padStep < 0 || velocity >= padVelocity)
             {
+#ifdef MYSTIK_SP16
+                pendingPad = source;
+#endif
                 const PadKey p = padOf (key);
                 padStep = p.slot, padShift = p.shift, padKey = key, padVelocity = velocity;
             }
@@ -176,6 +224,10 @@ public:
         applyKnobs();
         // The same key again without a note off between (a sequencer's repeated note): it starts again, not a slide.
         forget (key);
+        owner = key;
+#ifdef MYSTIK_SP16
+        sounding = source;
+#endif
         const int mode = (int) knob[ParamId::notes];
         Hit h;
         h.force = velocity;
@@ -201,8 +253,7 @@ public:
             h.slide = newestKey() >= 0;
             voice.strike (h);
         }
-        remember (key);
-        owner = key;
+        remember (source);
     }
 
     // Hold follows the key or step pad that struck the drum last (`owner`): its note off ends it. Any other key let go
@@ -226,6 +277,9 @@ public:
             h.semis = (float) (back - 60);
             voice.strike (h);
             owner = back;
+#ifdef MYSTIK_SP16
+            sounding = heldKeys[held - 1];
+#endif
             return;
         }
         owner = -1;
@@ -237,6 +291,9 @@ public:
     void audition (int s)
     {
         applyKnobs();
+#ifdef MYSTIK_SP16
+        sounding = {};
+#endif
         owner = -1; // it takes the drum, as a step does: a key let go during it leaves its gate
         // The gate ends still to come are the older strikes' (a step's, an audition's): the audition's own ends its
         // Hold, and no step's gate is held on for a slide any more.
@@ -250,7 +307,96 @@ public:
         enqueue (now + (uint64_t) std::max (1.0, knob[ParamId::gate] * rate * 0.125), Queued::release, Hit {}, auditionClock);
     }
 
-    void choke() { voice.choke(), fx.cut(), held = 0, queueSize = 0, padStep = -1, owner = -1, slideHeld = false; }
+#ifdef MYSTIK_SP16
+    bool sequencing() const { return playing && seqOn(); }
+
+    // A key can be up while its follow-up hits are still scheduled. These
+    // observations never release a key, stop the voice or touch the effects.
+    template <class Visit> void activeStrikes (Visit visit) const
+    {
+        if (sounding.key >= 0 && !voice.finished() && visit (sounding)) return;
+        if (padStep >= 0 && visit (pendingPad)) return;
+        for (int i = 0; i < queueSize; ++i)
+            if (queue[i].source.key >= 0 && visit (queue[i].source)) break;
+    }
+    bool canSlideBack() const
+    {
+        return owner >= 0 && !seqOn() && knob[ParamId::notes] == 0 && !voice.asleep();
+    }
+    bool finalEndPending() const
+    {
+        // Pitch can slide onto a still-held key whose own end was already
+        // sent. Keep the last CLAP strike through that slide and any echo
+        // gap, so DriftOS cannot retire the track in the middle of it.
+        return voice.finished() ? fx.delayPending() : sounding.key >= 0 && sounding.id != -2;
+    }
+    bool sustainingNotes() const
+    {
+        // A sequencer step taking the drum clears the sounding address,
+        // even for a slide. Rolls, flams and auditions advance strikeCount.
+        return sounding.key >= 0 && padStep < 0 && !voice.asleep();
+    }
+
+    void resetPlayback()
+    {
+        voice.clearHistory();
+        regenerations = 0;
+        seedChanged = regridWanted = reseed = false;
+        reset();
+    }
+
+    // Overlapping IDs can change both the identity and the order of
+    // held keys. Rebuild newest-first, then restore the keyboard order.
+    [[gnu::noinline]] void rebindKeys (const StrikeSource* live, int count)
+    {
+        uint32_t seen[4] {};
+        held = 0;
+        while (count)
+        {
+            const auto& source = live[--count];
+            const uint32_t bit = 1u << (source.key & 31);
+            auto& word = seen[source.key >> 5];
+            if (word & bit) continue;
+            word |= bit;
+            heldKeys[held++] = source;
+        }
+        std::reverse (heldKeys, heldKeys + held);
+    }
+
+    void forgetChokedKey (int key)
+    {
+        forget (key);
+        // The last gate owner may differ from the last sounding strike,
+        // for instance when an older flam has just fired.
+        if (owner == key) owner = -1, voice.release();
+    }
+    void chokeNote (StrikeSource target)
+    {
+        if (padStep >= 0 && pendingPad.matches (target)) padStep = -1;
+        dropQueued ([target] (const Queued& q) { return q.source.matches (target); });
+        if (! sounding.matches (target)) return;
+        sounding = {};
+        voice.choke();
+        fx.cut();
+    }
+    void hiddenPanel (Telemetry& t) const
+    {
+        // No hidden scope writes. Discard history in constant time and keep
+        // the live indicators valid even if this is the last block before sleep.
+        if (t.scopeFrames.load (std::memory_order_relaxed))
+            t.scopeFrames.store (0, std::memory_order_relaxed);
+        t.light.store (voice.lightLevel(), std::memory_order_relaxed);
+        t.turing.store (st.turing, std::memory_order_relaxed);
+        t.cells.store (st.cells, std::memory_order_relaxed);
+    }
+#endif
+    void choke()
+    {
+#ifdef MYSTIK_SP16
+        sounding = {};
+#endif
+        voice.choke(), fx.cut(), held = 0, queueSize = 0, padStep = -1, owner = -1, slideHeld = false;
+    }
     void allNotesOff() { held = 0, owner = -1, voice.release(); }
     void allSoundOff() { choke(), fx.silence(); }
     void wheel (float bend, float mod) { voice.wheel (bend, mod); }
@@ -258,10 +404,20 @@ public:
     // The host's transport at the start of a process call of `frames`.
     void transport (bool isPlaying, double beats, double bpm, uint32_t frames)
     {
-        perFrame = bpm / 60.0 / rate;
+#ifdef MYSTIK_SP16
+        if (isPlaying) // manual strikes and auditions have their own fixed timing
+#endif
+            perFrame = bpm / 60.0 / rate;
         fx.tempo (bpm);
+#ifdef MYSTIK_SP16
+        // DriftOS can split its 64-frame period anywhere, including at Play.
+        // The same timeline must get the same late-start tolerance.
+        (void) frames;
+        constexpr double window = 64.;
+#else
         const double window = (double) std::max (frames, lastBlock);
         lastBlock = frames;
+#endif
         if (! isPlaying)
         {
             if (playing)
@@ -409,7 +565,14 @@ private:
         return { from - bank * steps, 12 * std::clamp (bank, -2, 3) };
     }
 
-    void remember (int key) // the newest last; with every place taken, the oldest key held is forgotten for it
+#ifdef MYSTIK_SP16
+    using HeldKey = StrikeSource;
+    static int keyOf (HeldKey k) { return k.key; }
+#else
+    using HeldKey = int;
+    static int keyOf (HeldKey k) { return k; }
+#endif
+    void remember (HeldKey key) // the newest last; with every place taken, the oldest key held is forgotten for it
     {
         if (held == (int) (sizeof (heldKeys) / sizeof (heldKeys[0])))
         {
@@ -421,6 +584,17 @@ private:
     }
     void forget (int key) // key < 0: every key
     {
+#ifdef MYSTIK_SP16
+        if (key < 0) { held = 0; return; }
+        for (int i = 0; i < held; ++i)
+            if (keyOf (heldKeys[i]) == key)
+            {
+                for (int j = i; j + 1 < held; ++j)
+                    heldKeys[j] = heldKeys[j + 1];
+                --held;
+                return; // noteOn removes a key before remembering it, so each appears once
+            }
+#else
         for (int i = 0; i < held; ++i)
             if (heldKeys[i] == key || key < 0)
             {
@@ -428,19 +602,20 @@ private:
                     heldKeys[j] = heldKeys[j + 1];
                 --held, --i;
             }
+#endif
     }
     // The newest key held that is not a step pad (Pitch's keyboard), or -1.
     int newestKey() const
     {
         for (int i = held - 1; i >= 0; --i)
-            if (! isPad (heldKeys[i]))
-                return heldKeys[i];
+            if (! isPad (keyOf (heldKeys[i])))
+                return keyOf (heldKeys[i]);
         return -1;
     }
     bool isHeld (int key) const
     {
         for (int i = 0; i < held; ++i)
-            if (heldKeys[i] == key)
+            if (keyOf (heldKeys[i]) == key)
                 return true;
         return false;
     }
@@ -463,6 +638,9 @@ private:
         const int s = padStep;
         padStep = -1;
         applyKnobs();
+#ifdef MYSTIK_SP16
+        sounding = pendingPad;
+#endif
         liveMark = padClock;
         playStep (s, padVelocity, (float) padShift);
         liveMark = noClock;
@@ -746,9 +924,11 @@ private:
         {
             st = initialState (k);
             fresh = reseed = false;
+#ifndef MYSTIK_SP16
             shownGeneration = ~0u; // the screen's generations start again
             if (telemetry != nullptr)
                 for (auto& g : telemetry->generations) g.store (0, std::memory_order_relaxed);
+#endif
         }
         preClockState = st, clockSnapshot = true; // a wrap told late decides this step again from here (relocate)
         const Decision d = decide (k, st);
@@ -766,6 +946,9 @@ private:
         }
         slideHeld = false;
         clockedLoud = true;
+#ifdef MYSTIK_SP16
+        sounding = {};
+#endif
         // The step takes the drum from a step pad: one struck on this frame gives way (a step plays at full force, so
         // it is never the softer, and it comes later), and a pad's or the page's audition's flam or roll hits still to
         // come are dropped. It takes it from every older strike too, and their gate ends still to come go: the page's
@@ -817,7 +1000,7 @@ private:
             voice.strike (grace);
             Hit main = h;
             main.stroke = Stroke::open, main.follow = true;
-            enqueue (now + (uint64_t) std::lround (0.022 * rate), Queued::hit, main, liveMark, isStep (k));
+            enqueue (now + (uint64_t) hitFrames (0.022 * rate), Queued::hit, main, liveMark, isStep (k));
             return;
         }
         if (h.stroke == Stroke::roll && ! h.slide)
@@ -833,7 +1016,7 @@ private:
                 if (i == 0)
                     voice.strike (r);
                 else
-                    enqueue (now + (uint64_t) std::lround (at), Queued::hit, r, liveMark, isStep (k));
+                    enqueue (now + (uint64_t) hitFrames (at), Queued::hit, r, liveMark, isStep (k));
                 at += gap, gap *= 0.7;
             }
             return;
@@ -878,9 +1061,16 @@ private:
         enum Kind : uint8_t { hit, release };
         uint64_t at;
         Kind kind;
+#ifdef MYSTIK_SP16
+        bool sequenced;
+        Hit h;
+        int64_t clock;
+        StrikeSource source {};
+#else
         Hit h;
         int64_t clock;
         bool sequenced; // the sequence's own hit (a step's flam, roll or bounce): it dies with Stop (releaseGate)
+#endif
     };
     // A full queue (bounces of balls dropped faster than they land, as a loop shorter than Bounce's cycle drops one
     // each time round; a burst of rolls) drops a hit, never a gate end: one lost would leave Hold lit with nothing to
@@ -907,16 +1097,37 @@ private:
         int i = queueSize++;
         while (i > 0 && queue[i - 1].at > at)
             queue[i] = queue[i - 1], --i;
+#ifdef MYSTIK_SP16
+        queue[i] = { at, kind, sequenced, h, k, kind == Queued::hit ? sounding : StrikeSource {} };
+#else
         queue[i] = { at, kind, h, k, sequenced };
+#endif
     }
     void fireQueued()
     {
+#ifdef MYSTIK_SP16
+        // Simultaneous Rolls can leave sixteen repeats due together.
+        // None of the handlers enqueue. Move the remaining suffix once.
+        int due = 0;
+        do
+            fire (queue[due++]);
+        while (due < queueSize && queue[due].at <= now);
+        queueSize -= due;
+        if (queueSize) std::memmove (queue, queue + due, queueSize * sizeof (Queued));
+    }
+    void fire (const Queued& q)
+    {
+#else
         const Queued q = queue[0];
         for (int i = 1; i < queueSize; ++i)
             queue[i - 1] = queue[i];
         --queueSize;
+#endif
         if (q.kind == Queued::hit)
         {
+#ifdef MYSTIK_SP16
+            sounding = q.source;
+#endif
             voice.strike (q.h);
             return;
         }
@@ -946,6 +1157,16 @@ private:
     void releaseGate()
     {
         bool auditioning = false;
+#ifdef MYSTIK_SP16
+        dropQueued ([&] (const Queued& q) {
+            if (q.kind == Queued::release && q.clock == auditionClock)
+            {
+                auditioning = true;
+                return false;
+            }
+            return q.kind == Queued::release || q.sequenced;
+        });
+#else
         for (int i = 0; i < queueSize; ++i)
             if (queue[i].kind == Queued::release && queue[i].clock == auditionClock)
                 auditioning = true;
@@ -955,6 +1176,7 @@ private:
                     queue[j] = queue[j + 1];
                 --queueSize, --i;
             }
+#endif
         slideHeld = false;
         if (! auditioning && owner < 0)
             voice.release();
@@ -962,6 +1184,18 @@ private:
     // The queued hits and gate ends `gone` picks, dropped.
     template <class Pick> void dropQueued (Pick gone)
     {
+#ifdef MYSTIK_SP16
+        // Compact once, preserving the order of hits at the same time.
+        // A channel choke can remove all 48 scheduled repeats together.
+        int keep = 0;
+        for (int i = 0; i < queueSize; ++i)
+            if (! gone (queue[i]))
+            {
+                if (keep != i) queue[keep] = queue[i];
+                ++keep;
+            }
+        queueSize = keep;
+#else
         for (int i = 0; i < queueSize; ++i)
             if (gone (queue[i]))
             {
@@ -969,6 +1203,7 @@ private:
                     queue[j] = queue[j + 1];
                 --queueSize, --i;
             }
+#endif
     }
     // A step pad's or the page's audition's flam or roll hits still to come, dropped when the sequence strikes.
     void dropLiveHits()
@@ -991,6 +1226,10 @@ private:
             telemetry->scope[at].store (out[i], std::memory_order_relaxed), at = (at + 1) & (Telemetry::scopeSize - 1);
         }
         scopeWrite = at;
+#ifdef MYSTIK_SP16
+        const auto valid = telemetry->scopeFrames.load (std::memory_order_relaxed);
+        if (valid < 1024) telemetry->scopeFrames.store (std::min (1024u, valid + n), std::memory_order_relaxed);
+#else
         lightCounter += n;
         // The light's trail: a value every 10.7 ms at 48 kHz (512 frames).
         while (lightCounter >= 512)
@@ -1000,6 +1239,7 @@ private:
             lightWrite = (lightWrite + 1) & (Telemetry::lightSize - 1);
             telemetry->lightAt.store (lightWrite, std::memory_order_release);
         }
+#endif
     }
     void publish()
     {
@@ -1009,10 +1249,13 @@ private:
         t.scopeAt.store (scopeWrite, std::memory_order_release);
         t.light.store (voice.lightLevel(), std::memory_order_relaxed);
         t.place.store (seqOn() && playing ? shownPlace : -1, std::memory_order_relaxed);
+#ifndef MYSTIK_SP16
         t.cycle.store (shownCycle, std::memory_order_relaxed);
         t.mode.store (mode(), std::memory_order_relaxed);
+#endif
         t.turing.store (st.turing, std::memory_order_relaxed);
         t.cells.store (st.cells, std::memory_order_relaxed);
+#ifndef MYSTIK_SP16
         if ((uint32_t) st.generation != shownGeneration || st.cells != shownCells)
         {
             shownGeneration = (uint32_t) st.generation, shownCells = st.cells;
@@ -1025,6 +1268,7 @@ private:
         t.accent.store (voice.lastStrikeAccented(), std::memory_order_relaxed);
         t.strikes.store (voice.strikeCount(), std::memory_order_release);
         t.renders.store (++renders, std::memory_order_relaxed);
+#endif
     }
 
     Telemetry* telemetry = nullptr;
@@ -1042,7 +1286,11 @@ private:
     SeqState st;
     SeqState preClockState; // `st` as the last clock found it, for deciding that step again on a late wrap
     bool clockSnapshot = false;
-    int heldKeys[16] {};
+#ifdef MYSTIK_SP16
+    StrikeSource sounding, pendingPad;
+#else
+    HeldKey heldKeys[16] {};
+#endif
     int held = 0;
     int padStep = -1;       // the step pad struck on this frame, still to play (-1: none)
     int padShift = 0;       // its bank's semitones
@@ -1065,5 +1313,10 @@ private:
     int queueSize = 0;
     int shownPlace = -1, shownCycle = 16;
     uint32_t shownGeneration = 0, shownCells = 0, scopeWrite = 0, scopeZeros = 0, lightWrite = 0, lightCounter = 0, renders = 0;
+#ifdef MYSTIK_SP16
+    // Keep the full keyboard off the lines containing the active gate
+    // and clock. Multiple channels and note IDs still share each pitch.
+    alignas (32) HeldKey heldKeys[128] {};
+#endif
 };
 } // namespace mystik

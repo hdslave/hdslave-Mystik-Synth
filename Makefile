@@ -58,3 +58,43 @@ bench: $(OUT)/bench
 
 clean:
 	rm -rf $(OUT)
+
+# Separate instrument builds for the SP-16 and a Linux DriftOS preview.
+SP16_CXX ?= arm-linux-gnueabi-g++
+SP16_CPU := -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp
+SP16_FLAGS := -O3 -ffp-contract=fast -fno-math-errno -fno-trapping-math -fno-exceptions -fno-rtti -fvisibility=hidden -fPIC
+SP16_COMMON := -std=c++17 $(WARN) -DMYSTIK_SP16 -Ithird_party/clap/include -Ithird_party/sp16plugins -Isrc
+SP16_DEPS := $(HEADERS) $(wildcard src/sp16/*.h third_party/sp16plugins/sixteen/*.h) Makefile
+SP16_RUN := qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot
+.PHONY: sp16 sp16-preview sp16-test
+sp16: $(OUT)/Mystik-sp16.clap
+sp16-preview: $(OUT)/preview/Mystik.clap
+
+$(OUT)/Mystik-sp16.clap: $(SOURCES) $(SP16_DEPS) src/exports.map
+	@mkdir -p $(@D)
+	$(SP16_CXX) $(SP16_CPU) $(SP16_FLAGS) $(SP16_COMMON) $(SOURCES) $(LDFLAGS) -o $@
+
+$(OUT)/preview/Mystik.clap: $(SOURCES) $(SP16_DEPS) src/exports.map
+	@mkdir -p $(@D)
+	$(CXX) $(SP16_FLAGS) $(SP16_COMMON) $(SOURCES) $(LDFLAGS) -o $@
+
+$(OUT)/sp16/%: tests/%.cpp tests/png.h $(SP16_DEPS)
+	@mkdir -p $(@D)
+	$(SP16_CXX) $(SP16_CPU) $(SP16_COMMON) -Wno-psabi -O2 $< -static-libstdc++ -static-libgcc -ldl -o $@
+
+# The QEMU instruction markers need stable guest addresses.
+$(OUT)/sp16/sp16-bench: SP16_COMMON += -no-pie
+$(OUT)/sp16/sp16-events: SP16_COMMON += -pthread
+sp16-test: sp16 $(OUT)/sp16/sp16-events $(OUT)/sp16/panel $(OUT)/sp16/fingerprint $(OUT)/sp16/sp16-math
+	sp16-check-glibc $(OUT)/Mystik-sp16.clap
+	$(SP16_RUN) $(OUT)/sp16/sp16-math
+	$(SP16_RUN) $(OUT)/sp16/sp16-events $(OUT)/Mystik-sp16.clap
+	$(SP16_RUN) $(OUT)/sp16/panel $(OUT)/Mystik-sp16.clap $(OUT)/sp16
+	$(SP16_RUN) $(OUT)/sp16/fingerprint $(OUT)/Mystik-sp16.clap tests/fingerprint-sp16.txt > $(OUT)/sp16/render.txt
+
+.PHONY: sp16-parity sp16-audio-parity
+sp16-audio-parity: SP16_COMPARE := --audio
+sp16-parity sp16-audio-parity: sp16 $(OUT)/sp16/sp16-parity
+	@test -f "$(BASELINE)" || { echo 'set BASELINE to the previous SP-16 .clap'; exit 2; }
+	$(SP16_RUN) $(OUT)/sp16/sp16-parity "$(BASELINE)" $(OUT)/Mystik-sp16.clap $(SP16_COMPARE)
+	$(SP16_RUN) $(OUT)/sp16/sp16-parity "$(BASELINE)" $(OUT)/Mystik-sp16.clap --stress

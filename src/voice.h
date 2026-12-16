@@ -160,10 +160,30 @@ public:
     void prepare (double hostRate)
     {
         fs = (float) (2.0 * hostRate);
+#ifdef MYSTIK_SP16
+        dampedBody = nullptr; // coefficients depend on the sample rate
+#if defined(__arm__)
+        lastStrike = -1.f;
+#endif
+#endif
         invFs = 1.0f / fs;
         decimator.design();
         reset();
     }
+
+#ifdef MYSTIK_SP16
+    // Explicit CLAP reset drops strike variation, drift, filter history
+    // and smoothing. Keep only the prepared rate and FIR design. The
+    // engine reapplies the current patch on the next render.
+    void clearHistory()
+    {
+        Voice clean {};
+        clean.fs = fs;
+        clean.invFs = invFs;
+        std::copy_n (decimator.coeff, Decimator::half / 4, clean.decimator.coeff);
+        *this = clean;
+    }
+#endif
 
     void reset()
     {
@@ -219,7 +239,14 @@ public:
         // Human: no two hits alike (force, place, the contact, the bend, each mode's tuning a hair), the same each time
         // for the same strike count.
         const float hu = knobs.human;
-        auto jitter = [this, hu] (uint32_t salt) { return hu * (unit ((int64_t) strikes, salt) - 0.5f); };
+        auto jitter = [this, hu] (uint32_t salt) {
+#if defined(MYSTIK_SP16) && defined(__arm__)
+            // unit is a pure function of the strike number. No random
+            // stream to advance while Human is off.
+            if (hu == 0.f) return 0.f;
+#endif
+            return hu * (unit ((int64_t) strikes, salt) - 0.5f);
+        };
         const float force = clampf (h.force * s.force * (1.0f + 0.16f * jitter (0x1f83d9abu)), 0.0f, 1.0f);
         // The accent capacitor: half of what it lacks at each accent, draining slowly between.
         float boost = 0.0f;
@@ -236,7 +263,18 @@ public:
         // The LED: a pulse of Strike's length at the force (accents harder), then Hold while the gate is held. A ping
         // lights the vactrol only partly (a default one to about 0.08 of the 292's full 40 mA, a gate near 6 kHz), so
         // the gate closes on the note in a few hundred ms, as a pinged 292 does; a longer Strike opens it further.
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        // Never reuse a rounded duration across a rate or FPSCR change.
+        const bool nearest = neonMode();
+        if (lastStrike != knobs.strike || ! nearest)
+        {
+            strikeFrames = std::max (1, hitFrames (strikeSeconds (knobs.strike) * fs));
+            lastStrike = nearest ? knobs.strike : -1.f;
+        }
+        strikeLeft = strikeFrames;
+#else
         strikeLeft = std::max (1, (int) std::lround (strikeSeconds (knobs.strike) * fs));
+#endif
         strikeLevel = 0.4f * force * (1.0f + boost);
         held = h.follow ? held : h.hold;
         holdLevel = force * (1.0f + 0.5f * boost) * knobs.hold * 0.06f;
@@ -254,27 +292,20 @@ public:
         for (int i = 0; i < 8; ++i)
             amp[i] = b.centre[i] + (b.edge[i] - b.centre[i]) * place, total += amp[i];
         const float norm = total > 0.0f ? 1.0f / total : 0.0f;
-        const float ringT = ringSeconds (knobs.ring) * s.modeDamp;
-        float fundamentalT60 = ringT;
+        updateDamping (b, s);
         for (int i = 0; i < 8; ++i)
         {
-            const bool fundamental = b.ratio[i] == 1.0f;
-            const float t60 = std::max (0.004f, ringT * b.decay[i] * (fundamental ? s.fundDamp : 1.0f));
-            if (fundamental) fundamentalT60 = t60;
-            const float r = (float) std::exp (-6.907755 / ((double) t60 * fs));
             (i < 4 ? mg0 : mg1)[i & 3] = amp[i] * norm;
-            (i < 4 ? mr0 : mr1)[i & 3] = r;
             (i < 4 ? detune0 : detune1)[i & 3] = 1.0f + 0.008f * jitter (0x9e3779b9u + (uint32_t) i * 0x632be5abu);
         }
         // The hand: a raised-cosine contact of area `force`, shorter the harder (it reaches higher modes: a soft hand is
         // darker), and a noise burst: broadband into the skin, and its crack (a band around noiseHz) into the gate.
         const float width = s.widthMs * (1.4f - 0.6f * force) * (1.0f + 0.4f * jitter (0x3c6ef372u));
-        pulseLen = std::max (2, (int) std::lround (width * 0.001f * fs));
+        pulseLen = std::max (2, (int) hitFrames (width * 0.001f * fs));
         pulseN = 0;
         pulseStep = 0.5f / (float) pulseLen;
         pulseAmp = 2.0f * force / (float) pulseLen * skinDrive;
         burst = force * std::sqrt (force) * s.burst;
-        burstDecay = (float) std::exp (-1.0 / ((double) s.burstMs * 0.001 * fs));
         burstCoef = onePoleCoeff (2.0f * (float) M_PI * (1500.0f + 14000.0f * s.bright) * invFs);
         {
             constexpr float q = 1.3f;
@@ -289,8 +320,6 @@ public:
         // The pitch: tension bends it (harder hits more; the body and stroke set the sign and depth) and the bend falls
         // as the head's swing does (amplitude squared: twice as fast as the fundamental's ring); Press rises.
         bendSemis = knobs.bend * 12.0f * force * b.bend * s.bend * (1.0f + 0.5f * jitter (0x4f1bbcdcu));
-        const double bendTau = std::min (0.15, std::max (0.012, (double) fundamentalT60 / 13.8));
-        bendDecay = (float) std::exp (-8.0 / (bendTau * fs));
         pressTarget = h.stroke == Stroke::press ? 2.0f + 5.0f * std::fabs (knobs.bend) : 0.0f;
         // Over a head still ringing, pressSemis is left where it is (control() walks it to pressTarget): an
         // interrupting stroke lets the bend fall back at the press's own rate, not snap to the unbent pitch.
@@ -326,6 +355,15 @@ public:
     // `frames` at the host's rate into `out` (mono). True if they were all silence.
     bool run (float* out, uint32_t frames)
     {
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        // Select once per span. Specializing keeps the unused scalar
+        // rotations and FIR taps out of the normal inner sample loop.
+        if (__builtin_expect (neonMode(), 1)) return runSpan<true> (out, frames);
+        return runSpan<false> (out, frames);
+    }
+    template <bool vectorMode> bool runSpan (float* out, uint32_t frames)
+    {
+#endif
         for (uint32_t i = 0; i < frames; ++i)
         {
             if (idle && decimator.silent())
@@ -334,8 +372,15 @@ public:
                 // accent capacitor and the light's history catch up when it wakes), so it is the same whatever the
                 // block size.
                 const uint32_t n = frames - i;
+#ifdef MYSTIK_SP16
+                clearAudio (out + i, n);
+                // Only the phase within a four-frame tick matters, including
+                // when the sample counter wraps during a long idle session.
+                skippedTicks += (n + ((tick + 3u) & 3u)) >> 2;
+#else
                 std::memset (out + i, 0, sizeof (float) * n);
                 skippedTicks += ((tick + n + 3) >> 2) - ((tick + 3) >> 2);
+#endif
                 tick += n;
                 return i == 0;
             }
@@ -346,8 +391,13 @@ public:
                 out[i] = decimator.push (0.0f, 0.0f);
                 continue;
             }
+#if defined(MYSTIK_SP16) && defined(__arm__)
+            const float a = inner (vectorMode), b = inner (vectorMode);
+            out[i] = decimator.push (a, b, vectorMode);
+#else
             const float a = inner(), b = inner();
             out[i] = decimator.push (a, b);
+#endif
         }
         return false;
     }
@@ -357,10 +407,40 @@ public:
     uint32_t strikeCount() const { return strikes; }
     float lastStrikeForce() const { return lastForce; }
     bool lastStrikeAccented() const { return lastAccent; }
+#ifdef MYSTIK_SP16
+    bool finished() const { return idle && decimator.silent(); }
+#endif
     bool asleep() const { return idle; } // the drum has gone quiet: the next strike starts it from silence
 
 private:
     static int clampBody (int b) { return b < 0 ? 0 : (b >= bodyCount ? bodyCount - 1 : b); }
+
+    void updateDamping (const Body& b, const StrokeShape& s)
+    {
+#ifdef MYSTIK_SP16
+        // Rolls and repeated notes often share all ten decay coefficients.
+        // Only the exponential decays are reused. Each hit still gets its
+        // own excitation, position, detune, accent and pitch.
+        if (dampedBody == &b && dampedStroke == &s && dampedRing == knobs.ring)
+            return;
+        dampedBody = &b;
+        dampedStroke = &s;
+        dampedRing = knobs.ring;
+#endif
+        const float ringT = ringSeconds (knobs.ring) * s.modeDamp;
+        float fundamentalT60 = ringT;
+        for (int i = 0; i < 8; ++i)
+        {
+            const bool fundamental = b.ratio[i] == 1.0f;
+            const float t60 = std::max (0.004f, ringT * b.decay[i] * (fundamental ? s.fundDamp : 1.0f));
+            if (fundamental) fundamentalT60 = t60;
+            const float r = (float) std::exp (-6.907755 / ((double) t60 * fs));
+            (i < 4 ? mr0 : mr1)[i & 3] = r;
+        }
+        burstDecay = (float) std::exp (-1.0 / ((double) s.burstMs * 0.001 * fs));
+        const double bendTau = std::min (0.15, std::max (0.012, (double) fundamentalT60 / 13.8));
+        bendDecay = (float) std::exp (-8.0 / (bendTau * fs));
+    }
 
     // From sleep: the gate and oscillator from rest, the knobs as they are (nothing to ease from), and the accent
     // capacitor and the light's history drained as they would have been over the sleep (a control tick each 4 frames).
@@ -377,6 +457,27 @@ private:
             skippedTicks = 0;
         }
     }
+
+#if defined(MYSTIK_SP16) && defined(__arm__)
+    static void tuneModes (v4 t, v4 r, v4& c, v4& s, v4& w)
+    {
+        const v4 limit = vdupq_n_f32 (.9f);
+        const v4 gain = vmulq_n_f32 (vsubq_f32 (limit, t), 10.f);
+        w = vminq_f32 (vmaxq_f32 (gain, vdupq_n_f32 (0.f)), vdupq_n_f32 (1.f));
+        t = vminq_f32 (t, limit);
+        // Same polynomial and operation order as sinPi4, with a
+        // separately rounded product in each ARMv7 multiply-add.
+        auto sine = [] (v4 x) {
+            const v4 xx = vmulq_f32 (x, x);
+            v4 p = vmlaq_n_f32 (vdupq_n_f32 (0.517489406f), xx, -0.063688005f);
+            p = vmlaq_f32 (vdupq_n_f32 (-2.02477257f), xx, p);
+            p = vmlaq_f32 (vdupq_n_f32 (3.1415211f), xx, p);
+            return vmulq_f32 (vmulq_f32 (x, vsubq_f32 (vdupq_n_f32 (1.f), xx)), p);
+        };
+        s = vmulq_f32 (r, sine (t));
+        c = vmulq_f32 (r, sine (vsubq_f32 (vdupq_n_f32 (.5f), t)));
+    }
+#endif
 
     // Every 8 inner samples: the slow parts.
     void control()
@@ -449,15 +550,26 @@ private:
         {
             modesDirty = false;
             modeF0 = f0;
-            const v4 t0 = splat (2.0f * incP) * ratio0 * detune0, t1 = splat (2.0f * incP) * ratio1 * detune1;
-            auto modes = [] (v4 t, v4 r, v4& c, v4& s, v4& w) {
-                for (int i = 0; i < 4; ++i)
-                    w[i] = clampf ((0.9f - t[i]) * 10.0f, 0.0f, 1.0f), t[i] = std::min (t[i], 0.9f);
-                const v4 sn = sinPi4 (t), cs = sinPi4 (0.5f - t);
-                c = r * cs, s = r * sn;
-            };
-            modes (t0, mr0, mc0, ms0, mw0);
-            modes (t1, mr1, mc1, ms1, mw1);
+#if defined(MYSTIK_SP16) && defined(__arm__)
+            if (__builtin_expect (neonMode(), 1))
+            {
+                const v4 k = vdupq_n_f32 (2.f * incP);
+                tuneModes (vmulq_f32 (vmulq_f32 (k, ratio0), detune0), mr0, mc0, ms0, mw0);
+                tuneModes (vmulq_f32 (vmulq_f32 (k, ratio1), detune1), mr1, mc1, ms1, mw1);
+            }
+            else
+#endif
+            {
+                const v4 t0 = splat (2.0f * incP) * ratio0 * detune0, t1 = splat (2.0f * incP) * ratio1 * detune1;
+                auto modes = [] (v4 t, v4 r, v4& c, v4& s, v4& w) {
+                    for (int i = 0; i < 4; ++i)
+                        w[i] = clampf ((0.9f - t[i]) * 10.0f, 0.0f, 1.0f), t[i] = std::min (t[i], 0.9f);
+                    const v4 sn = sinPi4 (t), cs = sinPi4 (0.5f - t);
+                    c = r * cs, s = r * sn;
+                };
+                modes (t0, mr0, mc0, ms0, mw0);
+                modes (t1, mr1, mc1, ms1, mw1);
+            }
         }
 
         // The vactrol: quicker when bright; Decay, this stroke's damping and the light's history set the fall.
@@ -551,14 +663,26 @@ private:
         resTarget = knobs.resonance;
         openTarget = openLight (knobs.open);
         tuneTarget = knobs.tune;
-        decayTau = decaySeconds (knobs.decay);
-        glideCoef = onePoleCoeff (8.0f * invFs / glideSeconds (knobs.glide));
-        pressCoef = onePoleCoeff (8.0f * invFs / 0.09f);
         driftDepth = 0.6f * knobs.drift * knobs.drift;
-        driftEvery = std::max (1, (int) (0.12f * fs / 8.0f));
-        driftCoef = onePoleCoeff (8.0f * invFs / 0.2f);
-        capDrain = (float) std::exp (-8.0 / (0.3 * fs));
-        historyCoef = onePoleCoeff (8.0f * invFs / 0.5f);
+#ifdef MYSTIK_SP16
+        // A Timbre or Position sweep does not change these time constants.
+        // Compare with the last calculation, including after a rate change.
+        if (timeRate != fs || lastDecay != knobs.decay || lastGlide != knobs.glide)
+#endif
+        {
+#ifdef MYSTIK_SP16
+            timeRate = fs;
+            lastDecay = knobs.decay;
+            lastGlide = knobs.glide;
+#endif
+            decayTau = decaySeconds (knobs.decay);
+            glideCoef = onePoleCoeff (8.0f * invFs / glideSeconds (knobs.glide));
+            pressCoef = onePoleCoeff (8.0f * invFs / 0.09f);
+            driftEvery = std::max (1, (int) (0.12f * fs / 8.0f));
+            driftCoef = onePoleCoeff (8.0f * invFs / 0.2f);
+            capDrain = (float) std::exp (-8.0 / (0.3 * fs));
+            historyCoef = onePoleCoeff (8.0f * invFs / 0.5f);
+        }
         const Body& b = bodies[clampBody (knobs.body)];
         for (int i = 0; i < 4; ++i)
             ratio0[i] = b.ratio[i], ratio1[i] = b.ratio[4 + i];
@@ -569,8 +693,17 @@ private:
     }
 
     // One inner sample.
+#if defined(MYSTIK_SP16) && defined(__arm__)
+    [[gnu::always_inline]] float inner (bool vectorMode)
+#else
     [[gnu::always_inline]] float inner()
+#endif
     {
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        const auto wave = [vectorMode] (float x) { return vectorMode ? sinTurnsNearest (x) : sinTurns (x); };
+#else
+        const auto wave = sinTurns;
+#endif
         // The LED and the light.
         float u = ledBase;
         if (strikeLeft > 0)
@@ -582,11 +715,18 @@ private:
         if (oscOn)
         {
             phaseM += incM;
-            phaseM -= std::floor (phaseM);
+            phaseM -= wholeTurns (phaseM);
             phaseP += incP;
-            phaseP -= std::floor (phaseP);
+            phaseP -= wholeTurns (phaseP);
+#if defined(MYSTIK_SP16) && defined(__arm__)
+            // The wrapped phase is in [0, 1). At exactly one half,
+            // nearest-even chooses zero, as in sinTurns.
+            const float m = phaseM > .5f ? phaseM - 1.f : phaseM;
+            const float pm = pmIndex != 0.0f ? pmIndex * sinPi (2.f * m) : 0.0f;
+#else
             const float pm = pmIndex != 0.0f ? pmIndex * sinTurns (phaseM) : 0.0f;
-            osc = sinTurns (phaseP + pm + pmFeedback * last);
+#endif
+            osc = wave (phaseP + pm + pmFeedback * last);
         }
 
         // The hand: the contact pulse and the burst.
@@ -595,7 +735,12 @@ private:
         {
             if (pulseN < pulseLen)
             {
+#if defined(MYSTIK_SP16) && defined(__arm__)
+                // The hand pulse spans just the positive half-cycle.
+                const float s = sinPi (2.f * ((float) pulseN * pulseStep));
+#else
                 const float s = sinTurns ((float) pulseN * pulseStep);
+#endif
                 excite = pulseAmp * s * s;
                 ++pulseN;
             }
@@ -618,16 +763,37 @@ private:
         float skin = 0.0f;
         if (skinActive)
         {
-            const v4 e = splat (excite);
-            const v4 u0 = mc0 * mu0 - ms0 * mv0 + mg0 * e, v0 = ms0 * mu0 + mc0 * mv0;
-            const v4 u1 = mc1 * mu1 - ms1 * mv1 + mg1 * e, v1 = ms1 * mu1 + mc1 * mv1;
-            mu0 = u0, mv0 = v0, mu1 = u1, mv1 = v1;
-            skin = sum (mw0 * v0 + mw1 * v1);
+#if defined(MYSTIK_SP16) && defined(__arm__)
+            if (__builtin_expect (vectorMode, 1))
+            {
+                // Keep the two sets of four modes in NEON. GCC 11 lowers
+                // the generic vector expressions to individual lane operations.
+                // ARMv7 VMLA/VMLS round the product before the add/subtract.
+                const v4 e = vdupq_n_f32 (excite);
+                const v4 u0 = vmlaq_f32 (vmlsq_f32 (vmulq_f32 (mc0, mu0), ms0, mv0), mg0, e);
+                const v4 u1 = vmlaq_f32 (vmlsq_f32 (vmulq_f32 (mc1, mu1), ms1, mv1), mg1, e);
+                mv0 = vmlaq_f32 (vmulq_f32 (ms0, mu0), mc0, mv0);
+                mv1 = vmlaq_f32 (vmulq_f32 (ms1, mu1), mc1, mv1);
+                mu0 = u0;
+                mu1 = u1;
+                const v4 weighted = vmlaq_f32 (vmulq_f32 (mw0, mv0), mw1, mv1);
+                const auto pair = vpadd_f32 (vget_low_f32 (weighted), vget_high_f32 (weighted));
+                skin = vget_lane_f32 (vpadd_f32 (pair, pair), 0);
+            }
+            else
+#endif
+            {
+                const v4 e = splat (excite);
+                const v4 u0 = mc0 * mu0 - ms0 * mv0 + mg0 * e, v0 = ms0 * mu0 + mc0 * mv0;
+                const v4 u1 = mc1 * mu1 - ms1 * mv1 + mg1 * e, v1 = ms1 * mu1 + mc1 * mv1;
+                mu0 = u0, mv0 = v0, mu1 = u1, mv1 = v1;
+                skin = sum (mw0 * v0 + mw1 * v1);
+            }
         }
 
         float x = oscLevel * osc + skinLevel * skinGain * skin + snapLevel * crack;
         if (folding)
-            x += foldMix * (sinTurns (foldGain * x + foldBias) - foldDc - x);
+            x += foldMix * (wave (foldGain * x + foldBias) - foldDc - x);
         x *= level; // after the fold, which would even out a softer hand
 
         // The gate: a trapezoidal SVF (Simper's form), its band-pass state held soft when resonant.
@@ -688,5 +854,15 @@ private:
     float lastForce = 0;
     uint32_t tick = 0, strikes = 0;
     Decimator decimator;
+#ifdef MYSTIK_SP16
+    const Body* dampedBody = nullptr;
+    const StrokeShape* dampedStroke = nullptr;
+    float dampedRing = -1;
+    float timeRate = 0, lastDecay = -1, lastGlide = -1;
+#if defined(__arm__)
+    int strikeFrames = 0;
+    float lastStrike = -1.f;
+#endif
+#endif
 };
 } // namespace mystik

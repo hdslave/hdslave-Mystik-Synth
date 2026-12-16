@@ -2,7 +2,7 @@
 
 > **Work in progress.**
 
-**A west-coast physical hand drum, Buchla-style vactrol low-pass gate, and 6-mode sequencer as a CLAP plug-in for the Akai MPC Sample.**
+**A west-coast physical hand drum, Buchla-style vactrol low-pass gate, and 6-mode sequencer as a CLAP plug-in for the Akai MPC Sample and SP-16.**
 
 <table>
   <tr>
@@ -15,13 +15,25 @@
   </tr>
 </table>
 
+## SP-16 touchscreen edition
+
+[**Mystik 0.4.1-sp16.13** · Install and play](docs/sp16/README.md)
+
+[![SP-16 PLAY with gesture pad and live waveform](docs/sp16/play.webp)](docs/sp16/README.md)
+[![SP-16 STEPS with four directly editable lanes](docs/sp16/steps.webp)](docs/sp16/README.md)
+
+The SP-16 build shares the sound engine, 15 presets and parameter ids with the MPC edition.
+It has seven 780 × 285 touch pages, playable steps, graph controls for two parameters at once,
+and 28 six-encoder banks. The images show the plug-in canvas. The host supplies its own header
+and encoder strip. Physical SP-16 performance is unverified.
+
 ## Annotated control guides
 
 [MPC Sample](docs/control-guides/mpc/README.md)
 
 [![Mystik on MPC Sample with callouts for its controls](docs/control-guides/mpc/overview.webp)](docs/control-guides/mpc/README.md)
 
-> **Desktop CLAP version (macOS & Windows):** A separate desktop CLAP build with all MPC screens on one interactive panel lives in [**`mac-clap/`**](mac-clap/) (`cd mac-clap && ./install-macos.sh`). Releases in this repo stay MPC Sample-only for now while the desktop builds are being finalized.
+> **Desktop CLAP version (macOS & Windows):** A separate desktop CLAP build with all MPC screens on one interactive panel lives in [**`mac-clap/`**](mac-clap/) (`cd mac-clap && ./install-macos.sh`).
 
 Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melodee-sample) / [hdslaveOS](https://github.com/hdslave/hdslaveOS) (64-bit ARM Linux, Cortex-A55). Mystik pairs an 8-mode physical membrane (nine bodies from tabla to iron bell) and a wavefolding complex oscillator — struck by eight hand strokes through a modelled 292 vactrol low-pass gate — with a six-mode sequencer, four lo-fi effects, and seven acid-rave custom pages under **hdslaveOS** (other hosts show the standard parameter list).
 
@@ -57,7 +69,7 @@ If you'd like to support the work on these plug-ins, you can donate at [ko-fi.co
 
 You may use these plug-ins to make, perform, record and sell music, including paid client work, without royalties or credit to hdslave. You may share complete, unchanged official releases for free with their notices intact. Selling the software, including it in a paid product or subscription, or distributing a modified version requires prior written permission from hdslave. Third-party components keep their own licenses. [Full plug-in license](LICENSE.txt).
 
-## Install
+## MPC Sample installation
 
 Copy `Mystik.clap` (built as below, or from the card's staging) to the card as
 `Melodee/Plugins/hdslave/hdslave Mystik.clap`, with this README and `LICENSE-OFL-departure-mono.txt`.
@@ -245,6 +257,271 @@ Goblet Maqsum (0.2): the maqsum on the Goblet body, the doumbek's own.
   ranges, Resonance bringing in the Lowpass mode's capacitor in the other modes, the timelines' strokes on one drum.
 
 ## Building and testing
+
+### SP-16
+
+Use the [sp16plugins](https://github.com/hdslave/sp16plugins) unit toolchain with GCC 11,
+its sysroot and QEMU. From the repository root inside the toolchain container, run
+`make -j2 sp16-test` to build and exercise `build/Mystik-sp16.clap`. The tests render the
+touchscreen pages and a stereo WAV in `build/sp16/`. The 52 ARM fingerprints in
+`tests/fingerprint-sp16.txt` come from the original 0.4.1 source compiled for the same
+Cortex-A9 target. The existing MPC hashes are specific to the A55 toolchain.
+
+Run `make sp16-parity BASELINE=/path/to/previous.clap` to compare the previous unit binary
+with the new one. It exchanges saved states in both directions, plays changing parameters
+across 64-frame and shorter blocks, and compares the pixels and dirty rectangles of 240 renders.
+The second pass compares 532,480 stereo frames with block lengths from 1 to 64,
+sample rates of 32, 44.1 and 48 kHz and all four ARM rounding modes.
+For comparisons across an intentional redesign such as sp16.7 to sp16.8, use
+`make sp16-audio-parity BASELINE=/path/to/previous.clap`. It reports how many
+images changed and still checks audio, presets, host redraw requests and dirty bounds.
+
+#### SP-16 performance and compatibility
+
+Version 0.4.1-sp16.13 smooths both edges of the grin and tapers its shadow
+at the corners. The original tilt, eyes and silver reflections stay in place.
+
+Version 0.4.1-sp16.12 restores the original eye and grin curves from
+`tools/rave_art.py`, including the lime fill and shadow. The silver highlights
+wrap around the top and sides of the ball, leaving the centre clear.
+
+Version 0.4.1-sp16.11 gives the PLAY smiley a 108-pixel silver ball with
+a soft reflection underneath. The lime oval eyes and rounded grin still
+brighten with the gate. The step lights and touch areas stay in place.
+
+Version 0.4.1-sp16.10 replaces the small shared smiley on PLAY with a 96-pixel
+chrome face. The eyes and grin brighten with the gate. A smooth ring shows all
+sixteen steps. The controls, touch areas and presets are unchanged.
+
+The editable artwork lives in `tools/sp16-smiley.cpp`. It samples each face pixel
+256 times and writes the face and one quadrant of the ring to `src/sp16/smiley.h`.
+The plug-in uses the embedded pixels and colors the lights during playback.
+To regenerate the header from the repository root, run
+
+```sh
+mkdir -p build
+c++ -std=c++17 -O2 tools/sp16-smiley.cpp -o build/smiley
+build/smiley > src/sp16/smiley.h
+```
+
+Version 0.4.1-sp16.9 gives the control rows matching aqua, violet and rose
+accents. A softer grid brings the waveform forward, and brighter stroke names
+make rests easier to read. The layout, gestures, sound and presets stay the same.
+
+Version 0.4.1-sp16.8 adds an illuminated step ring, a cyan waveform over a wireframe
+landscape, rotary indicators and stroke icons. The Bounce chart follows the engine’s
+hit count and force. New artwork is shared between instances. Animations reuse the
+previous frame and leave static controls alone. Graph labels no longer move the
+sound, and diagonal drags keep their initial axis. Audition and Regenerate expire
+independently, and deactivation clears both. Restarting one CLAP address repeatedly
+keeps a single held-key entry so another pitch can still play.
+
+Version 0.4.1-sp16.7 keeps the last note alive when Pitch slides back to a key
+whose own completion was already sent. This prevents DriftOS from retiring the
+track in a silent gap before an echo. The sound, controls and saved patches are
+unchanged. Completion records take eight bytes each, down from twelve. The plug-in
+stops checking queued hits once every outstanding address is accounted for. It can
+send a batch of finished notes without rebuilding the index on every refused block.
+
+Version 0.4.1-sp16.6 reports `CLAP_EVENT_NOTE_END` on the SP-16 and in its Linux preview.
+Each address includes port 0, channel, key and the original note ID. The audio thread
+waits for the last hit, slide or release and checks for a pending delay before the
+last end. It sends completions at the last frame of the block, after the parameter
+reports. Replaying an address supersedes an undelivered end at that address.
+Storage is fixed at 832 distinct outstanding addresses per instance. A full output
+queue is retried on the next process call. Sustained refusal beyond that storage
+limit can lose further notifications. Reset and activation clear the records.
+
+The ARM build skips stateless variation calculations with Human at zero and uses
+VFP rounding for the normal oscillator and folder paths. Non-default rounding
+modes keep the scalar sine path. The normal 64-frame idle block uses NEON clears.
+
+Version 0.4.1-sp16.5 keeps the pitch stack in order through overlapping note IDs
+and supports every MIDI pitch. A host reset now restarts Human and Drift and clears
+the waveform before the next block. A reset after auditioning a pad therefore plays
+the same first hit as a fresh instance. A new press during a preset change waits
+for that preset. Re-enabling Crush after silence no longer plays an old sample,
+even with a delayed echo pending. The panel layout and saved controls are unchanged.
+
+On the unit build, Volume automation reuses the Crush and Absorb coefficients
+when their inputs, rate and rounding allow. The voice selects a scalar or NEON
+loop once per span. Space processes the left and right allpasses together.
+Simultaneous scheduled hits run in order before the queue is compacted once.
+
+Version 0.4.1-sp16.4 uses ARMv7 NEON for membrane tuning, resonance and output
+filtering when the floating-point settings match. It reuses the strike duration at
+a fixed rate and setting, removes pending rolls in one pass and skips position
+conversion while stopped. A targeted choke now releases the last Hold owner even
+after overlapping hits and pitch slides. The PLAY waveform clears after sustained
+notes are cut. Loading a preset takes precedence over an older Regenerate event.
+The sound controls, panel layout, plug-in ID, preset keys and state format are unchanged.
+
+Version 0.4.1-sp16.3 tracks chokes by note ID, channel and key through releases,
+flams and rolls. It preserves the first step across split blocks and orders MIDI panic
+messages with notes on the same frame. It also keeps touchscreen edits in sync with
+host values, clears the old waveform after hidden playback and keeps negative octaves
+on sharp notes. The regression tests in `tests/sp16-events.cpp` run with `make sp16-test`.
+
+Version 0.4.1-sp16.2 reuses damping coefficients across matching strikes and time constants
+across unrelated knob movements. It reduces math library calls in the oscillator, gate,
+echo and spring. The preset keys, controls, display layout and state format are unchanged.
+
+The Cortex-A9 QEMU fixture in `tests/sp16-bench.cpp` counts guest instructions inside
+`process` at 44.1 kHz, 64 frames per call. The typical groove averaged 200,039.5 instructions
+in sp16.1, 103,527.2 in sp16.2, 103,508.7 in sp16.3 and 68,333.4 in sp16.4. The peak
+across 64 groups of three strikes was 395,871, 155,627, 155,486 and 102,408 respectively.
+Stereo hashes matched in all 18 workloads, including event spacings
+of 1, 2, 3, 4, 7 and 15 frames. These measurements exclude drawing and host processing.
+They do not establish timing or audio quality on physical hardware.
+
+The dense test plays eight pads together and repeats them 12 samples later. Mystik is
+monophonic. The table covers callback 128 after warming the modeled L1 caches on calls
+48–127. Each cache has 32 KiB, four ways and 32-byte lines. The two stack layouts
+change the addresses used by the guest.
+
+| Build and guest stack | Instructions | L1 data misses | L1 instruction misses | Distinct data lines |
+| --- | ---: | ---: | ---: | ---: |
+| sp16.1 short | 335,756 | 153 | 367 | 337 |
+| sp16.2 short | 143,727 | 125 | 285 | 302 |
+| sp16.3 short | 143,129 | 129 | 396 | 312 |
+| sp16.4 short | 99,883 | 122 | 117 | 302 |
+| sp16.1 long | 335,756 | 160 | 367 | 337 |
+| sp16.2 long | 143,727 | 125 | 285 | 302 |
+| sp16.3 long | 143,129 | 129 | 396 | 312 |
+| sp16.4 long | 99,883 | 122 | 117 | 302 |
+
+Compared with sp16.3, sp16.4 used 34.0% fewer instructions on the typical groove and
+30.2% fewer at the dense peak. The cache model counted seven fewer data misses and
+279 fewer instruction misses in the dense callback on both layouts.
+Real-time headroom on the SP-16 still needs a physical hardware test.
+
+The expanded fixture adds Volume changes every one, two and seven frames and
+16 simultaneous Roll notes in Strokes mode. Rebuilding the fixture changes
+code and stack addresses, so the following comparison reruns both binaries
+with the same expanded fixture. The original 18-workload figures above use
+the previous fixture.
+
+| Expanded test at 44.1 kHz | sp16.4 | sp16.5 |
+| --- | ---: | ---: |
+| Typical mean instructions | 68,334.4 | 65,311.2 |
+| Volume every frame, peak | 730,356 | 136,798 |
+| 16 Rolls, peak | 174,651 | 172,370 |
+| Three-strike follow-up peak | 102,409 | 99,258 |
+| Dense peak, both stacks | 99,884 | 96,061 |
+| Dense L1 data misses, both stacks | 121 | 119 |
+| Dense L1 instruction misses, both stacks | 117 | 70 |
+| Dense distinct lines, both stacks | 301 | 299 |
+
+Both the average and peak instruction count fell in each of 22 workloads.
+All stereo hashes matched. QEMU and the L1 model do not measure real device
+latency or CPU headroom.
+
+The sp16.6 fixture adds 256 overlapping note IDs, anonymous retriggers, 16 rolls
+followed by a choke, and cycling through all eight strokes. The same fixture
+measured both binaries at 44.1 kHz. All 26 stereo hashes matched. Each workload
+had a lower mean and peak instruction count. The callback ending all 256 notes
+together rose from 30,173 to 39,802 instructions, the only increase in 4,729 calls.
+The additional reporting code also increased modeled L1 misses.
+
+The sp16.7 build uses fewer guest instructions on all 4,729 calls in the
+same fixture. All 26 stereo hashes still match. The 64 follow-up strikes in the
+passage have a 95th percentile of 89,969 instructions, down from 90,175.
+The 256-note panic takes 14.5% fewer instructions with the accepting callback.
+With DriftOS's output queue copying all 256 events, a separate ARM replay
+measured 53,372 instructions in sp16.6 and 47,602 in sp16.7.
+
+The sp16.8 build matched all 26 stereo hashes. Of 4,729 process calls, 4,675 took
+fewer guest instructions and 35 took more, with the largest increase at 27.
+The same 256-note panic with DriftOS copying the events took 47,596 instructions.
+The new PLAY graphics take more work to initialize. The first frame rose from
+1.46 to 6.39 million guest instructions. Across eight subsequent playback updates
+at 1,920 audio frames per update, the mean fell from 2.65 to 1.67 million.
+These UI counts include drawing and comparing retained pixels on the main thread.
+
+| 26-workload fixture | sp16.5 | sp16.6 | sp16.7 | sp16.8 | sp16.9 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Typical mean instructions | 65,311 | 63,838 | 63,807 | 63,803 | 63,421 |
+| Idle | 630 | 501 | 471 | 464 | 472 |
+| 16 Rolls, peak | 172,370 | 163,904 | 161,871 | 161,847 | 161,404 |
+| Three-strike follow-up peak | 99,258 | 94,529 | 94,278 | 94,231 | 93,847 |
+| 256-note panic, block 144 | 30,173 | 39,802 | 34,032 | 34,026 | 33,794 |
+| Dense peak, both stacks | 96,061 | 93,601 | 92,662 | 92,580 | 92,172 |
+| Dense L1 data misses, short / long stack | 121 / 118 | 131 / 127 | 131 / 131 | 125 / 125 | 127 / 128 |
+| Dense L1 instruction misses, both stacks | 67 | 111 | 102 | 99 | 106 |
+| Dense distinct data lines, both stacks | 303 | 313 | 306 | 309 | 306 |
+
+The dense block is the first note burst following 80 warm-up calls. The smaller
+records reduce the working set, but data misses still depend on cache conflicts.
+In sp16.7 the long stack incurs four more data misses than sp16.6. In a separate stress
+case with one refused end and 254 held notes, 63 callbacks took up to 743 extra
+instructions. Once the host refused a fully retired list, a retry took 940
+instructions, down from 11,417. These are QEMU counts and modeled cache misses.
+Physical SP-16 timing and listening remain unverified.
+
+In sp16.9 only the panel drawing code and version label changed. The dense
+callback used 408 fewer guest instructions and touched three fewer data lines
+than sp16.8. The model counted two or three more data misses and seven more
+instruction misses, depending on the stack. Idle calls took eight extra
+instructions. The first PLAY frame fell from 6.39 to 6.29 million guest
+instructions. The next eight playback updates still averaged 1.67 million.
+
+In sp16.10 the first PLAY frame fell from 6.29 to 5.33 million guest
+instructions. Eight playback updates averaged 1.57 million, down 5.8% from
+sp16.9. The embedded artwork added 16 KiB to the ARM binary.
+
+All 4,729 measured audio calls and 1,829 calls with DriftOS copying the
+events took the same guest instructions as sp16.9. The three-strike follow-up
+peak stayed at 93,847 and the dense peak at 92,172 on both stack layouts.
+The dense callback touched 308 data lines, up from 306. Modeled L1 data misses
+fell from 127 and 128 to 123, and instruction misses from 106 to 96. In the
+separate burst test the short stack added one data miss.
+
+In sp16.11 the larger silver face adds 4 KiB to the ARM binary. QEMU counted
+5.05 million guest instructions for the first PLAY frame, down from 5.33 million.
+Eight playback updates averaged 1.58 million, up 0.37%. The 4,729 audio calls
+and 1,829 DriftOS event-copy calls matched sp16.10 in guest instructions.
+On both stack layouts the dense callback touched 305 data lines, down from 308.
+The model counted 128 L1 data misses, up from 123, and 93 instruction misses,
+down from 96. These counts do not measure timing on the physical SP-16.
+
+In sp16.12 eight playback updates averaged 1.55 million guest instructions,
+down 2.13% from sp16.11. The ARM binary size, audio instruction counts and
+modeled cache misses matched sp16.11 across the same tests. In sp16.13 the
+average for eight playback updates rose 0.14% from sp16.12. The binary size,
+audio instruction counts and modeled cache misses stayed the same.
+
+Unit binary SHA-256 values
+
+- sp16.1 `2cf69ab1c54ca9d177f1f3969ce6cb05d4dd61c35bb5eba35e78a0b46bb5eca2`
+- sp16.2 `a61c207453dc3ce7c0e857dd86da02b2febbb8fd946b67834e19a15c60359a56`
+- sp16.3 `442bfdf23e8eee1dcfdfd2760dbb59a491791cb36013b22c913249b27de78c4e`
+- sp16.4 `573bcbe913fc0fb46e70f5130e6f9241ecc1f7d1e797f940eb187b280a694e82`
+- sp16.5 `c1062378b1f585d8cd02feb0f8f06b7f6dfb66c01a968358fb3e5f3a39f50ef9`
+- sp16.6 `129bba2bcbce4ffc22b8c783be6f5400b9ebea20a895aab81de939c9f94d5685`
+- sp16.7 `ef6e0ec7abf92fd49cb65aac28f6cd707e94411d0599f67c7ce368663725c794`
+- sp16.8 `14b6fdc25e7df7d731176e2e3b04ed3e2f12794078ca5dec025312c8d982e89c`
+- sp16.9 `f97c1f5ac8fcdea2b0cafe6f65c058738a082a2bbb2f57277ef3f3f4ed3d6533`
+- sp16.10 `4a7be28146c0599e6018610a6f480486acd99720ad33185b432c008cbaac8bf6`
+- sp16.11 `46c1a9de1c581f4b69ec7ceb5b6f0d81dcbb14c7c5d8b0b3d554e3df8389e0d0`
+- sp16.12 `312f9d266c477eae9a88d18d6aa001df307e295a65d75821059192d4d15e961a`
+- sp16.13 `05bcc2bc71e8124e6c2d5d2495a53bd18866f50c0ba6c5be21185d90c6c6bdb7`
+
+#### Packaging
+
+With a sp16plugins checkout at `$KIT` and its unit checker built, run the following checks.
+Run the first command in the toolchain container with the kit mounted, and the last two
+on the desktop. The ZIP installs only the instrument and its documentation.
+
+```sh
+qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$KIT/build-unit/conformance/sp16plugins-check" --unit -j 2 --timeout 1800 build/Mystik-sp16.clap
+tools/package-sp16.sh "$KIT" build/Mystik-sp16.clap build/Mystik-0.4.1-sp16.13.zip
+"$KIT/build/conformance/sp16plugins-check" --zip build/Mystik-0.4.1-sp16.13.zip
+```
+
+For the Linux desktop host, `make sp16-preview` builds the same interface for the
+build machine in `build/preview/Mystik.clap`. Keep this separate from the unit package.
+
+### MPC Sample
 
 Built and tested in Melodee's build image (Debian bookworm, g++ 12) in the Colima profile `melodee`:
 

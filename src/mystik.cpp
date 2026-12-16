@@ -1,12 +1,16 @@
-// Mystik: a west-coast hand drum as a CLAP plug-in, made for the Akai MPC Sample.
+// Mystik: a west-coast hand drum for the MPC Sample and SP-16.
 // This file is the CLAP side: the factory, ports, parameters, state, presets, notes and MIDI, Melodee's screen page and
 // the process call, which cuts the block at each event so every change lands on its frame. The sound and the sequencer
 // are in engine.h, voice.h and fx.h; the page in screen.h.
 #include "engine.h"
+#ifdef MYSTIK_SP16
+#include "sp16/panel.h"
+#else
 #include "melodee_screen.h"
+#include "screen.h"
+#endif
 #include "params.h"
 #include "presets.h"
-#include "screen.h"
 
 #include <clap/clap.h>
 
@@ -31,6 +35,7 @@ const clap_plugin_descriptor descriptor {
     features,
 };
 
+#ifndef MYSTIK_SP16
 // The pads as Melodee reads them from a plug-in's library: with this, a plug-in track on Mystik plays its pads as
 // notes 36-51 (pads A01-A16) whatever the key or octave, - / + move the bank (an octave a step pad's bank, padOf), and
 // the Keys page names them. Kept in the binary by padsJson() below.
@@ -49,6 +54,8 @@ const char* padsJson()
     const char* volatile json = padMapJson;
     return json;
 }
+
+#endif
 
 // A bit a parameter row, set from any thread, taken (and cleared) by the audio thread.
 struct RowBits
@@ -72,10 +79,22 @@ struct Plugin
     const clap_host* host = nullptr;
     // Every parameter's value. The audio thread writes it from events; the main thread reads it, and writes it when a
     // state is loaded or the page edits. The engine notices those at the next block.
+#ifdef MYSTIK_SP16
+    sp16::Parameter values[paramCount];
+#else
     std::atomic<float> values[paramCount];
+#endif
     std::atomic<bool> mainChanged { false };
+#ifdef MYSTIK_SP16
+    std::atomic<uint32_t> loadSerial { 0 };
+    uint32_t settled = 0;
+#else
     std::atomic<bool> settleWanted { false }; // a whole state or preset landed: settle on it, don't ease
+#endif
     float applied[paramCount] {};
+#ifdef MYSTIK_SP16
+    sp16::Notes notes;
+#endif
     Telemetry telemetry;
     Engine engine { &telemetry };
     bool active = false;
@@ -83,6 +102,18 @@ struct Plugin
     // thread) to read the texts again.
     std::atomic<bool> textStale { false };
     const clap_host_params* hostParams = nullptr;
+#ifdef MYSTIK_SP16
+    sp16::Panel panel { values, telemetry };
+    const sixteen_host_screen_t* hostScreen = nullptr;
+    const clap_host_remote_controls* remote = nullptr;
+    const clap_host_state* hostState = nullptr;
+    unsigned nextPaint = 0;
+    // The only panel button is Regenerate. Its only retry is Seed.
+    // The high word is the patch generation. In the low word, bit 0 is
+    // Regenerate and the remaining bits are the audition step plus one.
+    std::atomic<uint64_t> panelPress { 0 }, auditionAt { 0 };
+    bool seedPending = false; // audio thread, including flush while active
+#else
     // Melodee's page. Values it sets are told to the host from the next process or flush (outgoing); its buttons and
     // the step it plays act at the next block (presses, audition), if they are fresh.
     const melodee_screen_host_t* hostScreen = nullptr;
@@ -93,6 +124,7 @@ struct Plugin
     // the value then (tellReports). Only the audio side touches it (the main thread in a flush while inactive).
     RowBits reports;
     std::atomic<int> audition { -1 };
+#endif
     std::atomic<uint64_t> pressedAt { 0 };
     bool valuesMoved = false;
     float bend = 0.0f, mod = 0.0f; // MIDI pitch bend (semitones) and mod wheel
@@ -112,8 +144,16 @@ constexpr uint64_t pressFreshMs = 500;
 
 void requestPaint (const Plugin& p, uint32_t flags = 0)
 {
+#ifdef MYSTIK_SP16
+    if (! p.panel.visible.load (std::memory_order_relaxed)) return;
+    auto& pending = flags == sp16::Panel::animationOnly ? p.panel.animation : p.panel.dirty;
+    pending.store (true, std::memory_order_release);
+    if (p.hostScreen)
+        p.hostScreen->request_redraw (p.host);
+#else
     if (p.hostScreen != nullptr && p.hostScreen->redraw != nullptr)
         p.hostScreen->redraw (p.host, flags);
+#endif
 }
 
 TextContext contextOf (const Plugin& p)
@@ -161,8 +201,12 @@ void askToReport (const Plugin& p)
 
 // The values the page set, told to the host (its copy, its automation and its knobs follow). Retried if the queue is
 // full.
-void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
+void tellHost (Plugin& p, const clap_output_events* out, const clap_input_events* in)
 {
+#ifdef MYSTIK_SP16
+    if (! p.panel.queue.drain (out, in, p.values) && (p.active || out)) askToReport (p);
+#else
+    (void) in;
     if (out == nullptr || ! p.outgoing.any())
         return;
     bool refused = false;
@@ -173,14 +217,30 @@ void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
         {
             const uint32_t row = (uint32_t) (w * 64 + __builtin_ctzll (rows));
             rows &= rows - 1;
-            if (! pushValue (out, time, paramTable[row].id, p.values[row].load (std::memory_order_relaxed)))
+            if (! pushValue (out, 0, paramTable[row].id, p.values[row].load (std::memory_order_relaxed)))
                 p.outgoing.set (row), refused = true;
         }
     }
     if (refused)
         askToReport (p);
+#endif
 }
 
+#ifdef MYSTIK_SP16
+// Never replay a seed that a preset or host event has since replaced.
+void reportSeed (Plugin& p, const clap_output_events* out, uint32_t time)
+{
+    const auto v = p.values[paramIndex (ParamId::seed)].load (std::memory_order_relaxed);
+    if (pushValue (out, time, ParamId::seed, v, CLAP_EVENT_DONT_RECORD))
+        p.seedPending = false;
+    else if (out || p.active)
+        askToReport (p);
+}
+inline void tellReports (Plugin& p, const clap_output_events* out, uint32_t time, bool)
+{
+    if (p.seedPending) reportSeed (p, out, time);
+}
+#else
 // A kept report's flags and value: a button's release is 0 and recorded as its press was; a value the plug-in set
 // itself (Regenerate's Seed) is what it is now, and not the player's automation to record.
 uint32_t reportFlags (uint32_t row) { return paramTable[row].kind == Kind::button ? 0u : (uint32_t) CLAP_EVENT_DONT_RECORD; }
@@ -214,7 +274,7 @@ void keepReport (Plugin& p, const clap_output_events* out, uint32_t row)
 // A button's release, sent at its press: 0, recordable. Refused, it is kept for the start of the next call. Sent, it
 // leaves a release still kept from an earlier press as it is: that one goes first in the next call, so each press has
 // its own release.
-void reportRelease (Plugin& p, const clap_output_events* out, uint32_t time, uint32_t row)
+[[maybe_unused]] void reportRelease (Plugin& p, const clap_output_events* out, uint32_t time, uint32_t row)
 {
     if (! pushValue (out, time, paramTable[row].id, 0.0, 0))
         keepReport (p, out, row);
@@ -244,6 +304,8 @@ void tellReports (Plugin& p, const clap_output_events* out, uint32_t time, bool 
     if (refused && (out != nullptr || p.active))
         askToReport (p);
 }
+
+#endif
 
 // Parameters --------------------------------------------------------------------------------------------------
 
@@ -302,6 +364,14 @@ bool paramsFromText (const clap_plugin* plugin, clap_id id, const char* text, do
 void midi (Plugin& p, const uint8_t* data)
 {
     const int status = data[0] & 0xf0, a = data[1] & 0x7f, b = data[2] & 0x7f;
+#ifdef MYSTIK_SP16
+    if (status == 0x80 || status == 0x90) p.notes.rawNotes = true;
+    if (status == 0xb0 && b == 0 && (a == 120 || a == 123))
+    {
+        p.notes.count = 0;
+        p.notes.allHeld = false;
+    }
+#endif
     switch (status)
     {
         case 0x90:
@@ -341,6 +411,15 @@ void handle (Plugin& p, const clap_event_header* e, const clap_output_events* ou
             const float value = clampParam (info, (float) v->value);
             if (info.kind == Kind::button)
             {
+#ifdef MYSTIK_SP16
+                // Keep a host switch where it was set (SPEC 6.6). Only the
+                // rising edge regenerates. Restoring a state never fires it.
+                if (value > p.applied[index]) p.engine.press (info.id);
+                p.values[index].publish (value, p.settled);
+                p.applied[index] = value;
+                (void) out;
+                (void) lastFrame;
+#else
                 if (value >= 0.5f)
                 {
                     p.engine.press (info.id);
@@ -348,16 +427,28 @@ void handle (Plugin& p, const clap_event_header* e, const clap_output_events* ou
                 }
                 p.values[index].store (0.0f, std::memory_order_relaxed);
                 p.applied[index] = 0.0f;
+#endif
                 break;
             }
             const bool moved = p.applied[index] != value;
+#ifdef MYSTIK_SP16
+            p.values[index].publish (value, p.settled);
+#else
             p.values[index].store (value, std::memory_order_relaxed);
+#endif
             p.applied[index] = value;
             p.engine.set (info.id, value);
             if (moved)
                 textMoved (p, info.id), p.valuesMoved = true;
             break;
         }
+#ifdef MYSTIK_SP16
+        case CLAP_EVENT_NOTE_ON:
+        case CLAP_EVENT_NOTE_OFF:
+        case CLAP_EVENT_NOTE_CHOKE:
+            p.notes.handle (p.engine, *reinterpret_cast<const clap_event_note*> (e));
+            break;
+#else
         case CLAP_EVENT_NOTE_ON:
         {
             const auto* n = reinterpret_cast<const clap_event_note*> (e);
@@ -377,8 +468,56 @@ void handle (Plugin& p, const clap_event_header* e, const clap_output_events* ou
             break;
         }
         case CLAP_EVENT_NOTE_CHOKE: p.engine.choke(); break; // a cut: one drum, so the drum stops
+#endif
         case CLAP_EVENT_MIDI: midi (p, reinterpret_cast<const clap_event_midi*> (e)->data); break;
         default: break;
+    }
+}
+
+#ifdef MYSTIK_SP16
+// Both entry points can receive a switch edge immediately after a load.
+void applyMainChanges (Plugin& p)
+{
+    if (p.mainChanged.exchange (false, std::memory_order_acquire))
+    {
+        // A concurrent preset must not apply half a patch. Retry next
+        // block rather than waiting for its writer on the audio thread.
+        float snapshot[paramCount];
+        const auto serial = p.loadSerial.load (std::memory_order_acquire);
+        for (uint32_t i = 0; i < paramCount; ++i)
+            snapshot[i] = p.values[i].load (std::memory_order_relaxed);
+        std::atomic_thread_fence (std::memory_order_acquire);
+        if ((serial & 1u) || serial != p.loadSerial.load (std::memory_order_relaxed))
+            p.mainChanged.store (true, std::memory_order_release);
+        else
+        {
+            for (uint32_t i = 0; i < paramCount; ++i)
+                if (snapshot[i] != p.applied[i])
+                    p.applied[i] = snapshot[i], p.engine.set (paramTable[i].id, snapshot[i]);
+            if (serial != p.settled)
+                p.engine.settle(), p.settled = serial;
+        }
+    }
+}
+#endif
+
+void publishSeed (Plugin& p)
+{
+    float seedValue = 0.0f;
+    if (p.engine.takeSeed (seedValue))
+    {
+        const int index = paramIndex (ParamId::seed);
+#ifdef MYSTIK_SP16
+        p.applied[index] = seedValue;
+        // Keep applied in step with the engine even if a later preset
+        // won the race. Its Seed will be restored on the next snapshot.
+        p.seedPending = p.values[index].publish (seedValue, p.settled);
+#else
+        p.values[index].store (seedValue, std::memory_order_relaxed);
+        p.applied[index] = seedValue;
+        p.reports.set ((uint32_t) index);
+#endif
+        p.valuesMoved = true;
     }
 }
 
@@ -387,7 +526,12 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
     auto& p = of (plugin);
     const uint32_t count = in != nullptr ? in->size (in) : 0;
     bool changed = false;
-    tellReports (p, out, 0, true); // kept releases first, before this flush's own presses
+#ifdef MYSTIK_SP16
+    if (p.active && p.mainChanged.load (std::memory_order_relaxed)) applyMainChanges (p);
+    tellHost (p, out, in); // like process, consume queued touches before applying the host batch
+#else
+    tellReports (p, out, 0, true); // retry releases first
+#endif
     for (uint32_t i = 0; i < count; ++i)
     {
         const auto* e = in->get (in, i);
@@ -406,8 +550,13 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
         const int index = paramIndex (v->param_id);
         if (index >= 0 && paramTable[index].kind == Kind::button)
         {
+#ifdef MYSTIK_SP16
+            p.applied[index] = clampParam (paramTable[index], (float) v->value);
+            p.values[index].store (p.applied[index], std::memory_order_relaxed);
+#else
             if (clampParam (paramTable[index], (float) v->value) >= 0.5f)
                 reportRelease (p, out, 0, (uint32_t) index);
+#endif
         }
         else if (index >= 0)
         {
@@ -419,7 +568,13 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
             changed = true;
         }
     }
-    tellHost (p, out, 0);
+#ifdef MYSTIK_SP16
+    // A host may save a sleeping instrument immediately after flush.
+    // Publish a regenerated Seed now, with the same retry as process.
+    if (p.active) publishSeed (p);
+#else
+    tellHost (p, out, in);
+#endif
     tellReports (p, out, 0, false);
     if (changed)
         requestPaint (p);
@@ -466,12 +621,26 @@ bool readAll (const clap_istream* s, void* data, uint64_t size)
 // survives the load; a new Seed, Rule or Seq Mode among the values reseeds it through Engine::set as usual.
 void setAll (Plugin& p, const float* values)
 {
+#ifdef MYSTIK_SP16
+    p.panel.cancel();
+    p.panel.queue.edited = false;
+    p.panel.queue.generation.fetch_add (1, std::memory_order_release);
+    const auto serial = p.loadSerial.fetch_add (1, std::memory_order_acq_rel) + 2;
+    p.panelPress.store (0, std::memory_order_relaxed);
+#else
     p.outgoing.clear();
     p.presses.clear();
     p.audition.store (-1, std::memory_order_relaxed);
+#endif
+#ifdef MYSTIK_SP16
+    for (uint32_t i = 0; i < paramCount; ++i)
+        p.values[i].state.store ({ values[i], serial }, std::memory_order_relaxed);
+    p.loadSerial.store (serial, std::memory_order_release);
+#else
     for (uint32_t i = 0; i < paramCount; ++i)
         p.values[i].store (values[i], std::memory_order_relaxed);
     p.settleWanted.store (true, std::memory_order_release);
+#endif
     p.mainChanged.store (true, std::memory_order_release);
     if (! p.active)
         for (uint32_t i = 0; i < paramCount; ++i)
@@ -480,6 +649,9 @@ void setAll (Plugin& p, const float* values)
     if (p.host != nullptr && p.host->request_callback != nullptr)
         p.host->request_callback (p.host);
     requestPaint (p);
+#ifdef MYSTIK_SP16
+    if (p.host->request_process) p.host->request_process (p.host);
+#endif
 }
 
 bool stateSave (const clap_plugin* plugin, const clap_ostream* stream)
@@ -516,7 +688,11 @@ bool stateLoad (const clap_plugin* plugin, const clap_istream* stream)
             return false;
         sawHuman |= pair.id == ParamId::human;
         const int index = paramIndex (pair.id);
+#ifdef MYSTIK_SP16
+        if (index >= 0)
+#else
         if (index >= 0 && paramTable[index].kind != Kind::button)
+#endif
             loaded[index] = clampParam (paramTable[index], pair.value);
     }
     // A state from before Human (0.1 had none) sounded with no variation from hit to hit: it loads at 0, as the
@@ -524,6 +700,9 @@ bool stateLoad (const clap_plugin* plugin, const clap_istream* stream)
     if (! sawHuman)
         loaded[paramIndex (ParamId::human)] = 0.0f;
     setAll (p, loaded);
+#ifdef MYSTIK_SP16
+    if (p.hostParams && p.hostParams->rescan) p.hostParams->rescan (p.host, CLAP_PARAM_RESCAN_VALUES);
+#endif
     return true;
 }
 
@@ -595,11 +774,22 @@ bool pluginInit (const clap_plugin* plugin)
         p.applied[i] = paramTable[i].def;
         p.engine.set (paramTable[i].id, paramTable[i].def);
     }
-    (void) padsJson();
     p.hostParams = static_cast<const clap_host_params*> (p.host->get_extension (p.host, CLAP_EXT_PARAMS));
+#ifdef MYSTIK_SP16
+    p.remote = static_cast<const clap_host_remote_controls*> (p.host->get_extension (p.host, CLAP_EXT_REMOTE_CONTROLS));
+    if (! p.remote)
+        p.remote = static_cast<const clap_host_remote_controls*> (p.host->get_extension (p.host, CLAP_EXT_REMOTE_CONTROLS_COMPAT));
+    p.hostState = static_cast<const clap_host_state*> (p.host->get_extension (p.host, CLAP_EXT_STATE));
+    const auto* h = static_cast<const sixteen_host_screen_t*> (p.host->get_extension (p.host, SIXTEEN_EXT_SCREEN_HOST));
+    if (h && h->struct_size >= sizeof (*h) && h->version >= SIXTEEN_SCREEN_VERSION && h->request_redraw)
+        p.hostScreen = h;
+    p.engine.watch (nullptr);
+#else
+    (void) padsJson();
     p.hostScreen = static_cast<const melodee_screen_host_t*> (p.host->get_extension (p.host, MELODEE_SCREEN_CLAP_HOST));
     if (p.hostScreen == nullptr) // no page will ever read the engine's report of itself: don't keep it
         p.engine.watch (nullptr);
+#endif
     return true;
 }
 
@@ -610,20 +800,58 @@ void pluginDestroy (const clap_plugin* plugin)
     ::operator delete (p, std::align_val_t (64));
 }
 
+#ifdef MYSTIK_SP16
+void clearDisplay (Plugin& p)
+{
+    // A reset can be the last callback before a track goes to sleep.
+    p.engine.hiddenPanel (p.telemetry);
+    p.telemetry.place.store (-1, std::memory_order_relaxed);
+    p.panel.tail = 0;
+    p.shownPlace = -1;
+    p.shownStrikes = p.engine.strikeCount();
+}
+#endif
+
 bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t maxFrames)
 {
     auto& p = of (plugin);
     if (! (rate >= 8000.0 && rate <= 384000.0))
         return false;
     p.engine.prepare (rate, maxFrames);
+#ifdef MYSTIK_SP16
+    p.notes.reset();
+    p.nextPaint = (unsigned) (rate / 25.);
+    p.panel.interval = p.nextPaint;
+    clearDisplay (p);
+#endif
     p.active = true;
     return true;
 }
 
-void pluginDeactivate (const clap_plugin* plugin) { of (plugin).active = false; }
+void pluginDeactivate (const clap_plugin* plugin)
+{
+    of (plugin).active = false;
+#ifdef MYSTIK_SP16
+    of (plugin).panelPress.store (0, std::memory_order_relaxed);
+#endif
+}
 bool pluginStart (const clap_plugin*) { return true; }
 void pluginStop (const clap_plugin*) {}
-void pluginReset (const clap_plugin* plugin) { of (plugin).engine.reset(); }
+void pluginReset (const clap_plugin* plugin)
+{
+    auto& p = of (plugin);
+#ifdef MYSTIK_SP16
+    p.engine.resetPlayback();
+    p.notes.reset();
+    p.engine.wheel (0, 0);
+    p.mod = p.bend = 0;
+    p.panelPress.store (0, std::memory_order_relaxed);
+    clearDisplay (p);
+    requestPaint (p);
+#else
+    p.engine.reset();
+#endif
+}
 
 // Denormals: flushed to zero for the block (the gate and the membrane decay into them).
 struct FlushDenormals
@@ -632,6 +860,14 @@ struct FlushDenormals
     uint64_t saved;
     FlushDenormals() { asm volatile ("mrs %0, fpcr" : "=r"(saved)); asm volatile ("msr fpcr, %0" ::"r"(saved | (1ull << 24))); }
     ~FlushDenormals() { asm volatile ("msr fpcr, %0" ::"r"(saved)); }
+#elif defined(__arm__) && defined(MYSTIK_SP16)
+    uint32_t saved;
+    FlushDenormals()
+    {
+        asm volatile ("vmrs %0, fpscr" : "=r"(saved));
+        asm volatile ("vmsr fpscr, %0" :: "r"(saved | (3u << 24)) : "memory");
+    }
+    ~FlushDenormals() { asm volatile ("vmsr fpscr, %0" :: "r"(saved) : "memory"); }
 #elif defined(__SSE__)
     unsigned saved;
     FlushDenormals() { saved = __builtin_ia32_stmxcsr(); __builtin_ia32_ldmxcsr (saved | 0x8040); }
@@ -640,6 +876,25 @@ struct FlushDenormals
 };
 
 // The page's buttons and the step it plays, at the block's first frame, if they are fresh.
+#ifdef MYSTIK_SP16
+void takePress (Plugin& p, uint64_t press)
+{
+    if (uint32_t (press >> 32) != p.settled) return;
+    // A press made after a concurrent load belongs to the next snapshot.
+    // A newer press replacing this one must remain available as well.
+    if (! p.panelPress.compare_exchange_strong (press, 0, std::memory_order_acquire)) return;
+    const auto now = steadyMs();
+    const auto action = uint32_t (press);
+    if ((action & 1) && now - p.pressedAt.load (std::memory_order_acquire) <= pressFreshMs)
+        p.engine.press (ParamId::regenerate);
+    if ((action >> 1) && now - p.auditionAt.load (std::memory_order_acquire) <= pressFreshMs)
+        p.engine.audition (int (action >> 1) - 1);
+}
+inline void takePresses (Plugin& p)
+{
+    if (auto press = p.panelPress.load (std::memory_order_relaxed)) takePress (p, press);
+}
+#else
 void takePresses (Plugin& p)
 {
     if (! p.presses.any() && p.audition.load (std::memory_order_relaxed) < 0)
@@ -660,17 +915,24 @@ void takePresses (Plugin& p)
     if (fresh && s >= 0)
         p.engine.audition (s);
 }
+#endif
 
 clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process* process)
 {
     auto& p = of (plugin);
     FlushDenormals flush;
     const uint32_t frames = process->frames_count;
-    if (process->audio_outputs_count < 1 || process->audio_outputs[0].channel_count < 1)
+    if (process->audio_outputs_count < 1 || ! process->audio_outputs || process->audio_outputs[0].channel_count < 1
+        || ! process->audio_outputs[0].data32 || ! process->audio_outputs[0].data32[0])
         return CLAP_PROCESS_ERROR;
     float* left = process->audio_outputs[0].data32[0];
     float* right = process->audio_outputs[0].channel_count > 1 ? process->audio_outputs[0].data32[1] : nullptr;
 
+#ifdef MYSTIK_SP16
+    const bool visible = p.panel.visible.load (std::memory_order_relaxed);
+    p.engine.watch (visible ? &p.telemetry : nullptr);
+    if (p.mainChanged.load (std::memory_order_relaxed)) applyMainChanges (p);
+#else
     // Values the main thread changed (a state, a preset, the page): looked through only when it wrote some.
     if (p.mainChanged.exchange (false, std::memory_order_acquire))
     {
@@ -683,8 +945,12 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         if (p.settleWanted.exchange (false, std::memory_order_acquire))
             p.engine.settle();
     }
-    tellHost (p, process->out_events, 0);
-    tellReports (p, process->out_events, 0, true); // kept releases first, before this block's own presses
+#endif
+    tellHost (p, process->out_events, process->in_events);
+#ifndef MYSTIK_SP16
+    // Only the MPC has momentary buttons with releases to retry.
+    tellReports (p, process->out_events, 0, true);
+#endif
 
     // Events at the block's first frame, in their order of meaning: settings first (a setting sent with Play is in
     // place for what Play does), then the transport, then notes and the page's presses (what a note does depends
@@ -697,32 +963,117 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
             return true;
         if (e->type != CLAP_EVENT_MIDI)
             return false;
-        const uint8_t status = reinterpret_cast<const clap_event_midi*> (e)->data[0] & 0xf0;
+        const auto* data = reinterpret_cast<const clap_event_midi*> (e)->data;
+        const uint8_t status = data[0] & 0xf0;
+#ifdef MYSTIK_SP16
+        // All Sound Off and All Notes Off must stay ordered with note-ons.
+        if (status == 0xb0 && (data[1] == 120 || data[1] == 123) && ! data[2]) return false;
+#endif
         return status != 0x80 && status != 0x90; // the wheel and CCs set; MIDI notes play
     };
+#ifndef MYSTIK_SP16
     uint32_t at0 = 0;
     while (at0 < count && in->get (in, at0)->time == 0)
         ++at0;
     for (uint32_t i = 0; i < at0; ++i)
         if (setting (in->get (in, i)))
             handle (p, in->get (in, i), process->out_events, lastFrame);
-
-    if (const auto* t = process->transport)
-    {
+#endif
+    auto transport = [&p] (const clap_event_transport* t, uint32_t span) {
+        if (t == nullptr)
+        {
+            p.engine.transport (false, 0., 120., span);
+            return;
+        }
         const bool playing = (t->flags & CLAP_TRANSPORT_IS_PLAYING) != 0;
         const bool placed = (t->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) != 0;
         // A tempo that is no number, or none, is 120; the rest is held to 1-1000 BPM.
         const bool tempo = (t->flags & CLAP_TRANSPORT_HAS_TEMPO) && std::isfinite (t->tempo) && t->tempo > 0.0;
         const double bpm = tempo ? std::min (std::max (t->tempo, 1.0), 1000.0) : 120.0;
+#ifdef MYSTIK_SP16
+        // A stopped transport still sets the delay tempo. The sequencer
+        // ignores its position, so skip the fixed-point conversion.
+        if (! playing)
+        {
+            p.engine.transport (false, 0., bpm, span);
+            return;
+        }
+#endif
         const double beats = placed ? (double) t->song_pos_beats / (double) CLAP_BEATTIME_FACTOR : p.engine.ownPosition();
-        p.engine.transport (playing, beats, bpm, frames);
+        p.engine.transport (playing, beats, bpm, span);
+    };
+#ifdef MYSTIK_SP16
+    // Keep the common case free of event scans. Otherwise apply settings
+    // first at each split, then transport and notes in their original order.
+    uint32_t next = 0;
+    if (!count)
+    {
+        transport (process->transport, frames);
+        takePresses (p);
+        if (frames) p.engine.render (left, right, frames);
     }
     else
-        p.engine.transport (false, 0.0, 120.0, frames);
+    {
+        uint32_t done = 0;
+        do
+        {
+            uint32_t until = frames;
+            const clap_event_header* deferred = nullptr;
+            uint32_t rest = 0;
+            while (next < count)
+            {
+                const auto* e = in->get (in, next);
+                if (e->time > done)
+                {
+                    until = std::min (frames, e->time);
+                    break;
+                }
+                ++next;
+                if (setting (e)) handle (p, e, process->out_events, lastFrame);
+                else if (!deferred)
+                {
+                    deferred = e;
+                    rest = next;
+                }
+            }
+            if (!done) transport (process->transport, frames);
+            // Keep the first non-setting event from the scan. Single
+            // notes need no second read from the host.
+            while (deferred)
+            {
+                // setting() already excluded non-core events. CLAP core
+                // types 0 through 2 are note-on, note-off and note-choke.
+                if (deferred->type <= CLAP_EVENT_NOTE_CHOKE)
+                    p.notes.handle (p.engine, *reinterpret_cast<const clap_event_note*> (deferred));
+                else if (deferred->type == CLAP_EVENT_TRANSPORT)
+                    transport (reinterpret_cast<const clap_event_transport*> (deferred), frames - done);
+                else
+                    handle (p, deferred, process->out_events, lastFrame);
+                deferred = nullptr;
+                while (rest < next)
+                {
+                    const auto* e = in->get (in, rest++);
+                    if (!setting (e)) { deferred = e; break; }
+                }
+            }
+            if (!done) takePresses (p);
+            if (until > done) p.engine.render (left + done, right ? right + done : nullptr, until - done);
+            done = until;
+        }
+        while (done < frames);
+    }
+#else
+    transport (process->transport, frames);
 
     for (uint32_t i = 0; i < at0; ++i)
         if (! setting (in->get (in, i)))
-            handle (p, in->get (in, i), process->out_events, lastFrame);
+        {
+            const auto* e = in->get (in, i);
+            if (e->type == CLAP_EVENT_TRANSPORT)
+                transport (reinterpret_cast<const clap_event_transport*> (e), frames);
+            else
+                handle (p, e, process->out_events, lastFrame);
+        }
     takePresses (p);
     uint32_t next = at0;
 
@@ -734,7 +1085,10 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
             const auto* e = in->get (in, next);
             if (e->time > done)
                 break;
-            handle (p, e, process->out_events, lastFrame);
+            if (e->space_id == CLAP_CORE_EVENT_SPACE_ID && e->type == CLAP_EVENT_TRANSPORT)
+                transport (reinterpret_cast<const clap_event_transport*> (e), frames - done);
+            else
+                handle (p, e, process->out_events, lastFrame);
             ++next;
         }
         uint32_t until = frames;
@@ -743,30 +1097,56 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         p.engine.render (left + done, right ? right + done : nullptr, until - done);
         done = until;
     }
+#endif
     for (; next < count; ++next) // events stamped past the block (a host's mistake): applied at its end
         handle (p, in->get (in, next), process->out_events, lastFrame);
 
     // Regenerate's new Seed, told to the host like a knob turned (below). The plug-in turned it itself, so it is not
     // the player's automation to record (reportFlags). Refused, the next call sends the Seed it has then.
-    float seedValue = 0.0f;
-    if (p.engine.takeSeed (seedValue))
-    {
-        const int index = paramIndex (ParamId::seed);
-        p.values[index].store (seedValue, std::memory_order_relaxed);
-        p.applied[index] = seedValue;
-        p.reports.set ((uint32_t) index);
-        p.valuesMoved = true;
-    }
+    publishSeed (p);
     // The kept values and the new Seed, after the block's own events, at its last frame, each at its value now: a value
     // the host sent in this block is answered with itself, never with an older one the host refused.
     tellReports (p, process->out_events, lastFrame, false);
     // The page: a strike, a step moved, or a value the host moved; it paces its own animation after that.
     const uint32_t strikes = p.engine.strikeCount();
+#ifdef MYSTIK_SP16
+    if (p.notes.pending && frames && !p.notes.finish (p.engine, process->out_events, lastFrame, count != 0))
+        askToReport (p);
+    const bool running = p.engine.sequencing();
+    if (running && p.host->request_process) p.host->request_process (p.host);
+    const int place = running ? p.engine.place() : -1;
+    // Keep the playhead current on a hidden page, even if Stop is the
+    // last callback before sleep. No scope work or redraw while hidden.
+    if (! visible)
+    {
+        p.engine.hiddenPanel (p.telemetry);
+        if (place != p.shownPlace) p.telemetry.place.store (place, std::memory_order_relaxed);
+    }
+    else
+    {
+        if (strikes != p.shownStrikes) p.panel.tail = 5;
+        if (p.nextPaint <= frames)
+        {
+            p.nextPaint = p.panel.interval;
+            // Leave time for the last 1024 scope samples to drain after
+            // an abrupt choke, including a held note past the attack tail.
+            if (p.engine.light() > 0.0001f)
+                p.panel.tail = std::max (p.panel.tail, 3u + 1024u / p.panel.interval);
+            if (p.panel.tail) --p.panel.tail, requestPaint (p, sp16::Panel::animationOnly);
+        }
+        else p.nextPaint -= frames;
+    }
+#else
     const int place = p.engine.place();
+#endif
     if (p.valuesMoved || strikes != p.shownStrikes || place != p.shownPlace)
     {
         p.shownStrikes = strikes, p.shownPlace = place;
+#ifdef MYSTIK_SP16
+        requestPaint (p, p.valuesMoved ? 0 : sp16::Panel::animationOnly);
+#else
         requestPaint (p);
+#endif
     }
     p.valuesMoved = false;
     // Never "sleep": the sequencer must hear the next Play, which is no event. The voice and effects skip their own
@@ -774,6 +1154,9 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     return CLAP_PROCESS_CONTINUE;
 }
 
+#ifdef MYSTIK_SP16
+#include "sp16/adapter.h"
+#else
 // Melodee's screen ---------------------------------------------------------------------------------------------
 
 hdui::Host hostOf (const melodee_screen_frame_t* f)
@@ -864,9 +1247,17 @@ void screenControls (const void* plugin, uint32_t ids[3])
 
 const melodee_screen_t screenExtension { screenDraw, screenInput, screenControls };
 
+#endif
 const void* pluginExtension (const clap_plugin*, const char* id)
 {
+#ifdef MYSTIK_SP16
+    if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &v2;
+    if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &v1;
+    if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0)
+        return &remotes;
+#else
     if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0) return &screenExtension;
+#endif
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &stateExtension;
     if (std::strcmp (id, CLAP_EXT_AUDIO_PORTS) == 0) return &audioExtension;

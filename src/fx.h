@@ -22,6 +22,9 @@ public:
     void prepare (double hostRate)
     {
         rate = (float) hostRate;
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        coefficientsValid = false;
+#endif
         // The echo's line: at least 2.6 s, a power of two for a masked wrap.
         size_t n = 1;
         while ((double) n < 2.6 * hostRate)
@@ -67,13 +70,30 @@ public:
 
     void set (const FxKnobs& k)
     {
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        // Volume automation can arrive every frame. The expensive powers
+        // depend only on Crush or Absorb, the rate and the rounding mode.
+        const bool nearest = neonMode();
+        const bool reuse = nearest && coefficientsValid;
+        const bool crushChanged = !reuse || knobs.crush != k.crush;
+        const bool absorbChanged = !reuse || knobs.absorb != k.absorb;
+        coefficientsValid = nearest;
+#endif
         knobs = k;
         driveGain = 1.0f + 7.0f * k.drive * k.drive;
         driveMakeup = 1.0f / std::sqrt (driveGain);
-        crushStep = std::pow (1500.0f / rate, k.crush);
-        crushLevels = std::exp2 (16.0f - 13.0f * k.crush);
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        if (crushChanged)
+#endif
+        {
+            crushStep = std::pow (1500.0f / rate, k.crush);
+            crushLevels = std::exp2 (16.0f - 13.0f * k.crush);
+        }
         feedback = 1.05f * k.repeats;
-        absorbCoef = onePoleCoeff (2.0f * (float) M_PI * 14000.0f * std::pow (600.0f / 14000.0f, k.absorb) / rate);
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        if (absorbChanged)
+#endif
+            absorbCoef = onePoleCoeff (2.0f * (float) M_PI * 14000.0f * std::pow (600.0f / 14000.0f, k.absorb) / rate);
         springFeedback = 0.35f + 0.57f * k.spaceDecay;
         volumeGain = k.volume * k.volume * 1.4f;
         retime();
@@ -88,6 +108,20 @@ public:
     // In: the voice in `left` (`silentIn`: all zeros). Out: both sides.
     void process (float* left, float* right, uint32_t frames, bool silentIn)
     {
+#ifdef MYSTIK_SP16
+        if (silentIn && dcOut == 0.f && dcIn == 0.f)
+        {
+            // Crush precedes Echo and Space. A bypassed latch must not
+            // replay an old strike, even while the delays are running.
+            if (knobs.crush <= 0.f) held = 0.f;
+            if (echoQuiet > mask && springQuiet > springMask &&
+                (knobs.crush <= 0.f || advanceSilentCrush (frames)))
+            {
+                if (right) clearAudio (right, frames);
+                return;
+            }
+        }
+#else
         // Nothing in, nothing left ringing (and no Crush, whose hold keeps time): silence at no cost.
         if (silentIn && dcOut == 0.0f && dcIn == 0.0f && echoQuiet > mask && springQuiet > springMask && knobs.crush <= 0.0f)
         {
@@ -95,6 +129,7 @@ public:
                 std::memset (right, 0, sizeof (float) * frames);
             return;
         }
+#endif
         // The fold's bias leaves DC: an 8 Hz high-pass first (its tail ends, exactly, under -200 dB).
         for (uint32_t i = 0; i < frames; ++i)
         {
@@ -110,11 +145,16 @@ public:
         if (knobs.crush > 0.0f)
             for (uint32_t i = 0; i < frames; ++i)
             {
+#ifdef MYSTIK_SP16
+                if (advanceCrush())
+                {
+#else
                 holdPhase += crushStep;
                 if (holdPhase >= 1.0f)
                 {
-                    holdPhase -= std::floor (holdPhase);
-                    held = std::rint (left[i] * crushLevels) / crushLevels;
+                    holdPhase -= wholeTurns (holdPhase);
+#endif
+                    held = roundIntegral (left[i] * crushLevels) / crushLevels;
                 }
                 left[i] = held;
             }
@@ -122,6 +162,14 @@ public:
         const bool echoOn = ! (knobs.echo <= 0.0f && echoQuiet > mask), tankOn = ! (knobs.space <= 0.0f && springQuiet > springMask);
         if (! echoOn && ! tankOn)
         {
+#if defined(MYSTIK_SP16) && defined(__arm__)
+            if (right)
+            {
+                for (uint32_t i = 0; i < frames; ++i)
+                    right[i] = left[i] = ceiling (left[i] * volumeGain);
+                return;
+            }
+#endif
             for (uint32_t i = 0; i < frames; ++i)
                 left[i] = ceiling (left[i] * volumeGain);
             if (right != nullptr)
@@ -156,8 +204,37 @@ public:
     void silence() { reset(); delay = -2.0f; }
     // A choke: the drum stops at once, so the DC blocker's memory of it goes too (or it would thump on); echoes ring on.
     void cut() { dcIn = dcOut = 0.0f; }
+#ifdef MYSTIK_SP16
+    bool delayPending() const
+    {
+        // Wait through the audible gap, including a moving, interpolated
+        // read head. The backing ring can be much longer than this delay.
+        return (knobs.echo > 0.f && echoQuiet <= uint32_t (std::max (delay, echoTarget)) + 2)
+               || (knobs.space > 0.f && springQuiet <= springMask);
+    }
+#endif
 
 private:
+#ifdef MYSTIK_SP16
+    // Preserve the free-running sample clock without processing silent
+    // data through the effects. A nonzero latch still has output to play.
+    [[gnu::noinline]] bool advanceSilentCrush (uint32_t frames)
+    {
+        if (held != 0.f || std::signbit (held)) return false;
+        for (uint32_t i = 0; i < frames; ++i)
+            advanceCrush();
+        return true;
+    }
+
+    bool advanceCrush()
+    {
+        holdPhase += crushStep;
+        if (holdPhase < 1.f) return false;
+        holdPhase -= wholeTurns (holdPhase);
+        return true;
+    }
+#endif
+
     // The echo's loop: exactly linear below 0.75 (a repeat is not squeezed), then a tanh knee toward 1 (Repeats over
     // 100 % runs away into it, held).
     static float softClip (float y)
@@ -194,7 +271,14 @@ private:
                 delay = echoTarget;
             delay += (echoTarget - delay) * 0.0005f; // a tape's glide to a new time
             const float back = (float) write - delay;
+#if defined(MYSTIK_SP16) && defined(__arm__)
+            // The echo line is at most 2^20 samples. Correct truncation
+            // only for a negative fractional position before the wrap.
+            const float truncated = (float) (int32_t) back;
+            const float floorBack = truncated > back ? truncated - 1.0f : truncated;
+#else
             const float floorBack = std::floor (back);
+#endif
             const uint32_t at = (uint32_t) (int32_t) floorBack & mask;
             const uint32_t next = (at + 1) & mask;
             const float frac = back - floorBack;
@@ -220,7 +304,13 @@ private:
                 ++echoWritten;
             left[i] = x + mix * tl;
             right[i] = x + mix * tr;
+#if defined(MYSTIK_SP16) && defined(__arm__)
+            // VFPv3 can test the silence threshold directly. The maximum
+            // itself is unused, and a loud input settles the test at once.
+            echoQuiet = std::fabs (x) < 1e-6f && std::fabs (tl) < 1e-6f && std::fabs (tr) < 1e-6f ? echoQuiet + 1 : 0;
+#else
             echoQuiet = std::fmax (std::fabs (x), std::fmax (std::fabs (tl), std::fabs (tr))) < 1e-6f ? echoQuiet + 1 : 0;
+#endif
             if (echoQuiet <= mask)
                 continue;
             // Quiet for a whole line's length: exactly silent from here. The tail just ended: what it left in the lines
@@ -234,6 +324,20 @@ private:
         }
     }
 
+#if defined(MYSTIK_SP16) && defined(__arm__)
+    [[gnu::cold, gnu::noinline]] static v2 scalarStages (v2* slot, v2 s)
+    {
+        for (int k = 0; k < 8; ++k)
+        {
+            const v2 old = slot[k];
+            const v2 v = s - 0.62f * old;
+            s = 0.62f * v + old;
+            slot[k] = v;
+        }
+        return s;
+    }
+#endif
+
     // Space: per side a feedback delay through eight stretched allpasses (H = (a + z^-2) / (1 + a z^-2), one multiply
     // each in lattice form): their dispersion smears each echo into a chirp, as a spring does. A high-pass at 150 Hz in,
     // a low-pass at 5.5 kHz in the loop. Left and right run as the two lanes of one vector.
@@ -241,6 +345,9 @@ private:
     {
         const float mix = knobs.space * knobs.space * 1.6f;
         constexpr float coefficient = 0.62f;
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        const bool vectorMode = neonMode();
+#endif
         const v2 fb = { springFeedback, springFeedback }, hp = { springHp, springHp }, lp = { springLp, springLp };
         for (uint32_t i = 0; i < frames; ++i)
         {
@@ -253,6 +360,22 @@ private:
             v2 s = (in - hpState) + fb * lpState;
             // Each stage's v[n-2] is in the slot of this sample's parity: read it, then leave v[n] there.
             v2* const slot = (springWrite & 1u) ? apOdd : apEven;
+#if defined(MYSTIK_SP16) && defined(__arm__)
+            // Keep both sides of each allpass together. ARMv7 VMLS/VMLA
+            // round the multiply first, as in the scalar recurrence.
+            if (__builtin_expect (vectorMode, 1))
+            {
+                for (int k = 0; k < 8; ++k)
+                {
+                    const v2 old = slot[k];
+                    const v2 v = vmls_n_f32 (s, old, coefficient);
+                    s = vmla_n_f32 (old, v, coefficient);
+                    slot[k] = v;
+                }
+            }
+            else
+                s = scalarStages (slot, s);
+#else
             for (int k = 0; k < 8; ++k)
             {
                 const v2 old = slot[k];
@@ -260,6 +383,7 @@ private:
                 s = coefficient * v + old;
                 slot[k] = v;
             }
+#endif
             const uint32_t at = springWrite;
             spring[0][at] = s[0];
             spring[1][at] = s[1];
@@ -268,9 +392,15 @@ private:
             springWrite = (springWrite + 1) & springMask;
             left[i] = dryL + mix * tap[0];
             right[i] = dryR + mix * tap[1];
+#if defined(MYSTIK_SP16) && defined(__arm__)
+            const bool quiet = std::fabs (x) < 1e-6f && std::fabs (tap[0]) < 1e-6f && std::fabs (tap[1]) < 1e-6f
+                            && std::fabs (lpState[0]) < 1e-6f && std::fabs (lpState[1]) < 1e-6f;
+            springQuiet = quiet ? springQuiet + 1 : 0;
+#else
             const float loud = std::fmax (std::fmax (std::fabs (x), std::fmax (std::fabs (tap[0]), std::fabs (tap[1]))),
                                           std::fmax (std::fabs (lpState[0]), std::fabs (lpState[1])));
             springQuiet = loud < 1e-6f ? springQuiet + 1 : 0;
+#endif
             if (springQuiet > springMask)
             {
                 // Exactly silent from here. The tail just ended: the lines are cleared (8 to 16 KiB). Quiet before this
@@ -309,7 +439,15 @@ private:
     v2 apEven[8] {}, apOdd[8] {}, hpState {}, lpState {};
     float springHp = 0, springLp = 0, springFeedback = 0.5f;
     static constexpr uint32_t scratchSize = 256;
+#ifndef MYSTIK_SP16
     float scratch[scratchSize] {};
+#endif
     float volumeGain = 1;
+#if defined(MYSTIK_SP16) && defined(__arm__)
+    bool coefficientsValid = false;
+#endif
+#ifdef MYSTIK_SP16
+    float scratch[scratchSize] {}; // only used by mono hosts
+#endif
 };
 } // namespace mystik

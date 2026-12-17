@@ -13,6 +13,7 @@
 namespace P = mystik::ParamId;
 using Header = clap_event_header;
 const clap_plugin_factory* factory;
+int processRequests = 0;
 const clap_host host{CLAP_VERSION,
                      nullptr,
                      "SP16 probes",
@@ -21,7 +22,7 @@ const clap_host host{CLAP_VERSION,
                      "1",
                      [] (const clap_host*, const char*) -> const void* { return nullptr; },
                      nullptr,
-                     [] (const clap_host*) {},
+                     [] (const clap_host*) { ++processRequests; },
                      [] (const clap_host*) {}};
 using Pixels = std::vector<uint32_t>;
 struct Test
@@ -606,6 +607,137 @@ float crushAfterSilence (bool delay)
     return worst;
 }
 
+// Turing, Length 1, Mutate at full: the register changes on steps that do not strike and do not move the playhead.
+// The Mode tab painted block by block must match a full paint of its bars after every block. Returns the blocks in
+// which the register changed with no strike (the ones the old repaint rule missed), or -1 on a mismatch.
+int turingBars ()
+{
+    Test t;
+    t.set (P::seqOn, 1);
+    t.set (P::seqMode, mystik::SeqMode::turing);
+    t.set (P::length, 1);
+    t.set (P::mutate, 1);
+    t.start ();
+    t.open ();
+    t.tap (638, 20); // the Mode tab
+    Pixels shown = t.draw ();
+    int quietChanges = 0;
+    Pixels before = shown;
+    for (int b = 0; b < 1200; ++b)
+    {
+        t.run (nullptr, nullptr, 64, 0);
+        t.repaint (shown);
+        const Pixels whole = t.draw ();
+        if (different (shown, whole, 6, 139, 290, 141))
+        {
+            printf ("  block %d: the Mode tab's step bars painted block by block differ from a full paint\n", b);
+            return -1;
+        }
+        if (different (before, whole, 6, 139, 290, 141)) ++quietChanges;
+        before = whole;
+    }
+    return quietChanges;
+}
+
+// Raw MIDI and CLAP notes on one keyboard. A raw MIDI key held under two CLAP IDs on another key: releasing the newer
+// ID rebinds that key's owners, then releasing the older one must slide back to the MIDI key, which still holds the
+// gate. Up to sp16.14 the rebind kept only the CLAP list, so the MIDI key was dropped and the drum let go.
+float rawUnderRebind (bool twoIds)
+{
+    Test t;
+    t.set (P::seqOn, 0);
+    t.set (P::notes, 0);
+    t.set (P::hold, .6);
+    t.set (P::decay, 0);
+    t.set (P::ring, 0);
+    t.start ();
+    clap_event_midi raw{{sizeof raw, 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0}, 0, {0x90, 60, 127}};
+    t.run (&raw.header);
+    auto event = [&] (int type, int id, int key)
+    {
+        auto n = note (type, id);
+        n.key = key;
+        t.run (&n.header);
+    };
+    event (CLAP_EVENT_NOTE_ON, 2, 62);
+    if (twoIds)
+    {
+        event (CLAP_EVENT_NOTE_ON, 3, 62);
+        event (CLAP_EVENT_NOTE_OFF, 3, 62);
+    }
+    event (CLAP_EVENT_NOTE_OFF, 2, 62);
+    t.tail (300);
+    return t.tail (16);
+}
+
+// Crush turned off while it holds a sample, the drum released and left to die away, then Crush on again at the first
+// 64-frame edge after the tail ends: 64-frame and 1-frame blocks must give the same output. Up to sp16.14 the latch
+// was let go only in a whole silent block, so where the tail ended inside a 64-frame block that run replayed the held
+// sample when Crush came back. `pre` frames of silence first move the drum against the 64-frame grid.
+std::vector<float> crushReenabled (uint32_t pre, uint32_t frames, uint32_t& tailEnd)
+{
+    Test t;
+    t.set (P::crush, 1);
+    t.set (P::hold, .3);
+    t.set (P::decay, 0);
+    t.set (P::ring, 0);
+    t.set (P::volume, 1);
+    t.start ();
+    std::vector<float> out;
+    auto play = [&] (uint32_t count, const Header* e = nullptr) {
+        for (uint32_t done = 0; done < count; done += frames)
+        {
+            const uint32_t n = std::min (frames, count - done);
+            t.run (done == 0 ? e : nullptr, nullptr, n);
+            out.insert (out.end (), t.audio[0], t.audio[0] + n);
+        }
+    };
+    if (pre)
+    {
+        t.run (nullptr, nullptr, pre);
+        out.insert (out.end (), t.audio[0], t.audio[0] + pre);
+    }
+    auto on = note (CLAP_EVENT_NOTE_ON, 17), off = note (CLAP_EVENT_NOTE_OFF, 17);
+    play (64u * 8u, &on.header);
+    t.set (P::crush, 0);
+    if (tailEnd == 0)
+    {
+        play (64u * 2048u, &off.header);
+        for (uint32_t i = 0; i < out.size (); ++i)
+            if (out[i] != 0.f) tailEnd = i + 1;
+        return out;
+    }
+    const uint32_t onAt = pre + ((tailEnd - pre) / 64u + 1u) * 64u;
+    play (onAt - (uint32_t) out.size (), &off.header);
+    t.set (P::crush, 1);
+    play (256);
+    return out;
+}
+
+// The cases in which the tail ended inside a 64-frame block (the ones the old code got wrong), or -1 on a mismatch.
+int crushBlockSizes ()
+{
+    int discriminating = 0;
+    for (uint32_t pre = 0; pre < 64; pre += 7)
+    {
+        uint32_t tailEnd = 0;
+        crushReenabled (pre, 64, tailEnd);
+        if (tailEnd <= pre + 512 || tailEnd >= pre + 512 + 64u * 2040u)
+        {
+            printf ("  the drum's tail did not end inside the window (%u)\n", tailEnd);
+            return -1;
+        }
+        if ((tailEnd - pre) % 64u) ++discriminating;
+        const auto fine = crushReenabled (pre, 1, tailEnd), coarse = crushReenabled (pre, 64, tailEnd);
+        if (fine != coarse)
+        {
+            printf ("  Crush re-enabled after a tail ending at %u: 64-frame blocks differ from 1-frame blocks\n", tailEnd);
+            return -1;
+        }
+    }
+    return discriminating;
+}
+
 void hidden ()
 {
     Test t;
@@ -752,6 +884,31 @@ void noteEnds ()
         expect (t.ended.size () == 1 && is (t.ended[0], on), "natural release reports the exact input address once");
         t.run (&panic.header);
         expect (t.ended.size () == 1, "a late panic does not duplicate a natural end");
+    }
+    {
+        // A host that refuses every NOTE_END: the plug-in asks to be run for it for a while, then lets itself sleep, and
+        // still sends the end once the host takes it. Up to sp16.14 it asked in every call.
+        Test t;
+        t.set (P::seqOn, 0);
+        t.set (P::ring, 0);
+        t.set (P::decay, 0);
+        t.set (P::hold, 1);
+        t.start ();
+        t.room = 0;
+        t.run (&on.header);
+        t.tail (200);
+        t.run (&off.header);
+        const int first = processRequests;
+        t.tail (600);
+        const int asked = processRequests - first;
+        const int late = processRequests;
+        t.tail (200);
+        const int after = processRequests - late;
+        printf ("A host refusing NOTE_END: asked %d times, then %d in 200 more calls\n", asked, after);
+        expect (asked > 0 && after == 0, "an always-refusing host does not keep the plug-in awake for its NOTE_END");
+        t.room = 256;
+        t.run ();
+        expect (t.ended.size () == 1 && is (t.ended[0], on), "the refused end goes with the host's next call");
     }
     {
         Test t;
@@ -1145,6 +1302,21 @@ int main (int argc, char** argv)
     printf ("Crush peak after silence %.7f\n", ghost);
     expect (ghost == 0, "enabling Crush on a silent drum cannot replay a previous strike");
     expect (crushAfterSilence (true) == 0, "no stale Crush sample while a delayed echo is pending");
+    {
+        const float one = rawUnderRebind (false), two = rawUnderRebind (true);
+        printf ("MIDI key under CLAP notes: %.6f with one ID, %.6f after a rebind\n", one, two);
+        expect (one > .001f && two > .001f, "a raw MIDI key survives a rebind of the CLAP notes above it");
+    }
+    {
+        const int changes = turingBars ();
+        printf ("Turing at Length 1: the bars changed in %d blocks\n", changes);
+        expect (changes > 0, "the Mode tab repaints the Turing bars when the register changes without a strike");
+    }
+    {
+        const int cases = crushBlockSizes ();
+        printf ("Crush re-enabled after the tail: %d cases with the tail ending inside a block\n", cases);
+        expect (cases > 0, "Crush re-enabled after its tail sounds the same in 1-frame and 64-frame blocks");
+    }
     hidden ();
     bounceDisplay ();
     pitch ();

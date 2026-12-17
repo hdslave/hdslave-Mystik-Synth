@@ -141,6 +141,10 @@ struct Notes
 {
     using Note = StrikeSource;
     int count = 0, pending = 0;
+    // process() calls in a row in which the host refused the NOTE_END offered. After `patience` of them the plug-in
+    // stops asking to be run for its ends, so it can sleep; they go with the next call the host makes on its own.
+    int refused = 0;
+    static constexpr int patience = 64;
     uint32_t strikes = 0;
     bool sustaining = false, pitch = false, allHeld = true, rawNotes = false, unindexed = false;
 
@@ -167,7 +171,7 @@ struct Notes
 
     void reset()
     {
-        count = pending = 0;
+        count = pending = refused = 0;
         rawNotes = unindexed = false;
         sustaining = false;
         allHeld = true;
@@ -389,7 +393,7 @@ struct Notes
             // Raw MIDI also edits that stack, outside this CLAP list.
             if (remains)
             {
-                if (newestRemoved || rawNotes) engine.rebindKeys (live, count);
+                if (newestRemoved || rawNotes) engine.rebindKeys (live, count, rawNotes);
             }
             else if (cut) engine.forgetChokedKey (target.key);
             else engine.noteOff (target.key);
@@ -420,7 +424,7 @@ struct Notes
         for (int i = 0; i < 4; ++i)
             if (released[i] & held[i])
             {
-                engine.rebindKeys (live, count);
+                engine.rebindKeys (live, count, rawNotes);
                 break;
             }
         for (int i = 0; i < 4; ++i)

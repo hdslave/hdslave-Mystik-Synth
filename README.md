@@ -17,7 +17,7 @@
 
 ## SP-16 touchscreen edition
 
-[**Mystik 0.4.1-sp16.14** · Install and play](docs/sp16/README.md)
+[**Mystik 0.4.1-sp16.15** · Install and play](docs/sp16/README.md)
 
 [![SP-16 PLAY with gesture pad and live waveform](docs/sp16/play.webp)](docs/sp16/README.md)
 [![SP-16 STEPS with four directly editable lanes](docs/sp16/steps.webp)](docs/sp16/README.md)
@@ -283,6 +283,19 @@ images changed and still checks audio, presets, host redraw requests and dirty b
 
 #### SP-16 performance and compatibility
 
+Version 0.4.1-sp16.15 fixes three more cases found in review. None changes the
+fingerprints.
+- With Crush off, its held sample is let go at the exact sample the sound falls silent. Up to
+  sp16.14 that happened only at the start of a whole silent host block, so after a tail that
+  ended inside a 64-frame block, Crush turned on at the next block replayed an old sample that
+  1-frame blocks did not. While the drum still sounds, Crush keeps the sample, as the original
+  does.
+- The Mode tab repaints the Turing bars whenever the register changes. At Length 1 with
+  Mutate above 0 it could change with no strike and no step move, and the bars went stale.
+- A key held by raw MIDI survives when the CLAP notes on another key are rebound, so
+  releasing them slides back to it. A host that refuses note ends for 64 calls in a row no
+  longer keeps Mystik awake (DriftOS sends only CLAP notes and takes every end).
+
 Version 0.4.1-sp16.14 fixes four rare cases found in review. None changes the sound in
 round-to-nearest, which DriftOS always uses.
 - The strike damping and the voice's time constants are no longer reused after the host
@@ -519,6 +532,7 @@ Unit binary SHA-256 values
 - sp16.12 `312f9d266c477eae9a88d18d6aa001df307e295a65d75821059192d4d15e961a`
 - sp16.13 `05bcc2bc71e8124e6c2d5d2495a53bd18866f50c0ba6c5be21185d90c6c6bdb7`
 - sp16.14 `35a869ec38308a0ecf43bb173cc44329651946d4870a3338db7b90a946739feb`
+- sp16.15 `25b1e4db74f9554731337f9ff873d35f67b325cc5d823169f849a24ae110e6bb`
 
 #### Packaging
 
@@ -528,8 +542,8 @@ on the desktop. The ZIP installs only the instrument and its documentation.
 
 ```sh
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$KIT/build-unit/conformance/sp16plugins-check" --unit -j 2 --timeout 1800 build/Mystik-sp16.clap
-tools/package-sp16.sh "$KIT" build/Mystik-sp16.clap build/Mystik-0.4.1-sp16.14.zip
-"$KIT/build/conformance/sp16plugins-check" --zip build/Mystik-0.4.1-sp16.14.zip
+tools/package-sp16.sh "$KIT" build/Mystik-sp16.clap build/Mystik-0.4.1-sp16.15.zip
+"$KIT/build/conformance/sp16plugins-check" --zip build/Mystik-0.4.1-sp16.15.zip
 ```
 
 For the Linux desktop host, `make sp16-preview` builds the same interface for the

@@ -1,6 +1,6 @@
 # hdslave Mystik for SP-16
 
-**0.4.1-sp16.14** · Hand drum, complex oscillator and six-mode sequencer
+**0.4.1-sp16.15** · Hand drum, complex oscillator and six-mode sequencer
 
 Unzip the SP-16 package at the root of your plug-in USB stick. The instrument lives at
 `Plugins/Mystik.clap`. In DriftOS, load **hdslave Mystik** on a plug-in track and open its panel.
@@ -99,6 +99,10 @@ For automation, a rising edge on Regenerate picks a seed and a falling edge rear
   hits. A wildcard choke silences the drum, echo and space.
 - Mystik sends CLAP `NOTE_END` for completed notes, including choked notes. A release
   can outlast the key press while the drum rings, a roll repeats or a delayed echo is pending.
+  With OPEN above 0 the gate never closes fully, so the last note's end comes with the next
+  note, a choke or a panic. A host that refuses note ends for 64 calls in a row is no longer
+  asked to run Mystik for them; they go with its next call. If 832 different notes wait for
+  an end the host refused, later notes get none. DriftOS takes every end.
 - The CLAP id is `com.hdslave.mystik`. The instrument keeps Mystik's 116 parameter ids,
   MYST v1 state and factory preset keys. User presets belong to the host under `Presets/Plugins/`.
 - Built for ARMv7-A softfp, 44.1 kHz and 1–64 frame host calls. Supports sp16plugins

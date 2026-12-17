@@ -131,6 +131,23 @@ public:
         }
 #endif
         // The fold's bias leaves DC: an 8 Hz high-pass first (its tail ends, exactly, under -200 dB).
+#ifdef MYSTIK_SP16
+        // Crush off but still holding a sample: it lets go at the exact sample the sound falls silent, whatever the
+        // host's blocks, so turning Crush on after a tail never replays it. While sound goes on it keeps the sample, as
+        // the original does. (Up to sp16.14 it let go only at the start of a whole silent block: after a tail that
+        // ended inside a 64-frame block, Crush turned on at the next block replayed it, and with 1-frame blocks not.)
+        if (knobs.crush <= 0.0f && (held != 0.0f || std::signbit (held)))
+            for (uint32_t i = 0; i < frames; ++i)
+            {
+                const float x = left[i];
+                const float y = x - dcIn + dcCoef * dcOut;
+                dcOut = (x == 0.0f && std::fabs (y) < 1e-10f) ? 0.0f : y;
+                dcIn = x;
+                left[i] = dcOut;
+                if (x == 0.0f && dcOut == 0.0f) held = 0.0f;
+            }
+        else
+#endif
         for (uint32_t i = 0; i < frames; ++i)
         {
             const float x = left[i];

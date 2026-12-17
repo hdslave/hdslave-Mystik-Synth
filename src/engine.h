@@ -347,10 +347,24 @@ public:
 
     // Overlapping IDs can change both the identity and the order of
     // held keys. Rebuild newest-first, then restore the keyboard order.
-    [[gnu::noinline]] void rebindKeys (const StrikeSource* live, int count)
+    // `rawKeys`: raw MIDI notes have been played. Keys held only by them
+    // are not in the CLAP list; they keep their order, below the CLAP keys.
+    [[gnu::noinline]] void rebindKeys (const StrikeSource* live, int count, bool rawKeys)
     {
         uint32_t seen[4] {};
-        held = 0;
+        int kept = 0;
+        if (rawKeys)
+        {
+            uint32_t listed[4] {};
+            for (int i = 0; i < count; ++i)
+                listed[live[i].key >> 5] |= 1u << (live[i].key & 31);
+            for (int i = 0; i < held; ++i)
+            {
+                const int k = heldKeys[i].key;
+                if (! (listed[k >> 5] & 1u << (k & 31))) heldKeys[kept++] = heldKeys[i];
+            }
+        }
+        held = kept;
         while (count)
         {
             const auto& source = live[--count];
@@ -360,7 +374,7 @@ public:
             word |= bit;
             heldKeys[held++] = source;
         }
-        std::reverse (heldKeys, heldKeys + held);
+        std::reverse (heldKeys + kept, heldKeys + held);
     }
 
     void forgetChokedKey (int key)
@@ -379,6 +393,8 @@ public:
         voice.choke();
         fx.cut();
     }
+    // The Turing register and the automaton's cells, as the Mode tab draws them.
+    uint64_t patternBits() const { return (uint64_t) st.turing << 32 | st.cells; }
     void hiddenPanel (Telemetry& t) const
     {
         // No hidden scope writes. Discard history in constant time and keep

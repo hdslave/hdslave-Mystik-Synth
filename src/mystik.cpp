@@ -130,6 +130,9 @@ struct Plugin
     float bend = 0.0f, mod = 0.0f; // MIDI pitch bend (semitones) and mod wheel
     uint32_t shownStrikes = 0;
     int shownPlace = -2;
+#ifdef MYSTIK_SP16
+    uint64_t shownBits = 0;
+#endif
 };
 
 Plugin& of (const clap_plugin* p) { return *static_cast<Plugin*> (p->plugin_data); }
@@ -1110,8 +1113,13 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     // The page: a strike, a step moved, or a value the host moved; it paces its own animation after that.
     const uint32_t strikes = p.engine.strikeCount();
 #ifdef MYSTIK_SP16
-    if (p.notes.pending && frames && !p.notes.finish (p.engine, process->out_events, lastFrame, count != 0))
-        askToReport (p);
+    if (p.notes.pending && frames)
+    {
+        const int before = p.notes.pending;
+        const bool delivered = p.notes.finish (p.engine, process->out_events, lastFrame, count != 0);
+        if (delivered || p.notes.pending < before) p.notes.refused = 0;
+        if (! delivered && p.notes.refused < sp16::Notes::patience) ++p.notes.refused, askToReport (p);
+    }
     const bool running = p.engine.sequencing();
     if (running && p.host->request_process) p.host->request_process (p.host);
     const int place = running ? p.engine.place() : -1;
@@ -1139,10 +1147,18 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
 #else
     const int place = p.engine.place();
 #endif
+#ifdef MYSTIK_SP16
+    // The Turing register and the cells change with no strike and no step move too (Length 1, Mutate above 0, its
+    // step's bit off): their bars repaint then as well.
+    const uint64_t bits = p.engine.patternBits();
+    if (p.valuesMoved || strikes != p.shownStrikes || place != p.shownPlace || bits != p.shownBits)
+#else
     if (p.valuesMoved || strikes != p.shownStrikes || place != p.shownPlace)
+#endif
     {
         p.shownStrikes = strikes, p.shownPlace = place;
 #ifdef MYSTIK_SP16
+        p.shownBits = bits;
         requestPaint (p, p.valuesMoved ? 0 : sp16::Panel::animationOnly);
 #else
         requestPaint (p);

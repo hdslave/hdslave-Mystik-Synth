@@ -57,7 +57,7 @@ struct alignas (32) Telemetry
     static constexpr int scopeSize = 2048;
     std::atomic<float> light { 0.0f };
     std::atomic<int> place { -1 };
-    std::atomic<uint32_t> turing { 0 }, cells { 0 }, scopeAt { 0 }, scopeFrames { 0 };
+    std::atomic<uint32_t> turing { 0 }, cells { 0 }, scopeState { 0 };
     alignas (32) std::atomic<float> scope[scopeSize];
     Telemetry() { for (auto& s : scope) s.store (0.0f, std::memory_order_relaxed); }
 };
@@ -122,7 +122,7 @@ public:
     {
 #ifdef MYSTIK_SP16
         sounding = pendingPad = {};
-        scopeWrite = scopeZeros = 0;
+        scopeWrite = scopeZeros = scopeValid = 0;
         shownPlace = -1;
 #endif
         voice.reset();
@@ -198,6 +198,7 @@ public:
     // distinct from a CLAP note whose host supplied the anonymous ID -1.
     void noteOn (int key, float velocity, int32_t id = -2, int16_t channel = 0)
     {
+        velocity = velocity >= 0.f ? std::min (velocity, 1.f) : 0.f;
         const StrikeSource source { id, channel, (int16_t) key };
 #else
     void noteOn (int key, float velocity)
@@ -395,12 +396,13 @@ public:
     }
     // The Turing register and the automaton's cells, as the Mode tab draws them.
     uint64_t patternBits() const { return (uint64_t) st.turing << 32 | st.cells; }
-    void hiddenPanel (Telemetry& t) const
+    void hiddenPanel (Telemetry& t)
     {
         // No hidden scope writes. Discard history in constant time and keep
         // the live indicators valid even if this is the last block before sleep.
-        if (t.scopeFrames.load (std::memory_order_relaxed))
-            t.scopeFrames.store (0, std::memory_order_relaxed);
+        scopeValid = 0;
+        if (t.scopeState.load (std::memory_order_relaxed))
+            t.scopeState.store (0, std::memory_order_release);
         t.light.store (voice.lightLevel(), std::memory_order_relaxed);
         t.turing.store (st.turing, std::memory_order_relaxed);
         t.cells.store (st.cells, std::memory_order_relaxed);
@@ -493,9 +495,18 @@ public:
                     clock (lastStep);
                     continue;
                 }
+#if defined(__arm__) && defined(MYSTIK_SP16)
+                const double d = ahead - clockSlack;
+                if (d < (double) run)
+                {
+                    const uint32_t n = (uint32_t) d;
+                    run = n + (d > (double) n);
+                }
+#else
                 const double untilStep = std::ceil (ahead - clockSlack);
                 if (untilStep < (double) run)
                     run = (uint32_t) untilStep;
+#endif
             }
             if (padStep >= 0) // a step pad struck on this frame: played after the frame's gate ends and its step
             {
@@ -1243,8 +1254,7 @@ private:
         }
         scopeWrite = at;
 #ifdef MYSTIK_SP16
-        const auto valid = telemetry->scopeFrames.load (std::memory_order_relaxed);
-        if (valid < 1024) telemetry->scopeFrames.store (std::min (1024u, valid + n), std::memory_order_relaxed);
+        if (scopeValid < 1024) scopeValid = std::min (1024u, scopeValid + n);
 #else
         lightCounter += n;
         // The light's trail: a value every 10.7 ms at 48 kHz (512 frames).
@@ -1262,7 +1272,11 @@ private:
         if (telemetry == nullptr)
             return;
         auto& t = *telemetry;
+#ifdef MYSTIK_SP16
+        t.scopeState.store ((scopeValid << 16) | scopeWrite, std::memory_order_release);
+#else
         t.scopeAt.store (scopeWrite, std::memory_order_release);
+#endif
         t.light.store (voice.lightLevel(), std::memory_order_relaxed);
         t.place.store (seqOn() && playing ? shownPlace : -1, std::memory_order_relaxed);
 #ifndef MYSTIK_SP16
@@ -1329,6 +1343,9 @@ private:
     int queueSize = 0;
     int shownPlace = -1, shownCycle = 16;
     uint32_t shownGeneration = 0, shownCells = 0, scopeWrite = 0, scopeZeros = 0, lightWrite = 0, lightCounter = 0, renders = 0;
+#ifdef MYSTIK_SP16
+    uint32_t scopeValid = 0;
+#endif
 #ifdef MYSTIK_SP16
     // Keep the full keyboard off the lines containing the active gate
     // and clock. Multiple channels and note IDs still share each pitch.

@@ -146,6 +146,25 @@ inline GateResponse gateResponse (double rf, const GateCircuit& c)
     g.q = std::sqrt (g.a1 * g.a3) / g.a2;
     return g;
 }
+#if defined(MYSTIK_SP16) && defined(__arm__)
+inline GateResponse gateTransfer (double rf, const GateCircuit& c)
+{
+    constexpr double c1 = 1e-9, c2 = 220e-12;
+    const double ra = c.ra, c3 = c.c3, boost = c.boost;
+    double a = 1.0;
+    if (c3 > 0.0)
+    {
+        const double amax = (2.0 * c1 * ra + (c2 + c3) * (ra + rf)) / (c3 * ra);
+        a = 1.0 + c.resonance * (0.985 * amax - 1.0);
+    }
+    GateResponse g;
+    g.a1 = 1.0 + 2.0 * rf / ra;
+    g.a2 = rf * (2.0 * c1 + c2 - c3 * (a - 1.0) + (c2 + c3) * rf / ra);
+    g.a3 = rf * rf * c1 * (c2 + c3);
+    g.gain = boost / g.a1;
+    return g;
+}
+#endif
 // |H| in dB at `hz` (the screen's curve).
 inline double gateDb (const GateResponse& g, double hz)
 {
@@ -164,6 +183,8 @@ public:
         dampedBody = nullptr; // coefficients depend on the sample rate
 #if defined(__arm__)
         lastStrike = -1.f;
+        crackStroke = nullptr;
+        invTwoPiFs = 1.0 / (2.0 * M_PI * (double) fs);
 #endif
 #endif
         invFs = 1.0f / fs;
@@ -180,6 +201,9 @@ public:
         Voice clean {};
         clean.fs = fs;
         clean.invFs = invFs;
+#if defined(__arm__)
+        clean.invTwoPiFs = invTwoPiFs;
+#endif
         std::copy_n (decimator.coeff, Decimator::half / 4, clean.decimator.coeff);
         *this = clean;
     }
@@ -206,6 +230,9 @@ public:
         gateDirty = true;
         noise = 0x2545f491u;
         tick = 0;
+#ifdef MYSTIK_SP16
+        skippedTicks = 0;
+#endif
         smoothed = false;
         retune();
     }
@@ -306,6 +333,21 @@ public:
         pulseStep = 0.5f / (float) pulseLen;
         pulseAmp = 2.0f * force / (float) pulseLen * skinDrive;
         burst = force * std::sqrt (force) * s.burst;
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        if (! nearest || crackStroke != &s || crackRate != fs)
+        {
+            crackStroke = nearest ? &s : nullptr;
+            crackRate = fs;
+            burstCoef = onePoleCoeff (2.0f * (float) M_PI * (1500.0f + 14000.0f * s.bright) * invFs);
+            constexpr float q = 1.3f;
+            const float g = tanPi (std::min (s.noiseHz * invFs, 0.45f));
+            crackK = 1.0f / q;
+            crackA1 = 1.0f / (1.0f + g * (g + crackK));
+            crackA2 = g * crackA1;
+            crackA3 = g * crackA2;
+        }
+        crackS1 = crackS2 = 0.0f;
+#else
         burstCoef = onePoleCoeff (2.0f * (float) M_PI * (1500.0f + 14000.0f * s.bright) * invFs);
         {
             constexpr float q = 1.3f;
@@ -316,6 +358,7 @@ public:
             crackA3 = g * crackA2;
             crackS1 = crackS2 = 0.0f;
         }
+#endif
         exciting = true;
         // The pitch: tension bends it (harder hits more; the body and stroke set the sign and depth) and the bend falls
         // as the head's swing does (amplitude squared: twice as fast as the fundamental's ring); Press rises.
@@ -543,6 +586,24 @@ private:
             driftValue += (driftTarget - driftValue) * driftCoef;
         }
         const float semis = tuneSemis + note + bendSemis + pressSemis + driftDepth * driftValue + wheelSemis;
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        const bool nearest = neonMode();
+        float f0;
+        if (nearest && lastF0 >= 0.0f && semisValid && bitsEqual (semis, lastSemis))
+            f0 = lastF0;
+        else
+        {
+            f0 = clampf (tuneRootHz * exp2Fast (semis * (1.0f / 12.0f)), 8.0f, 6000.0f);
+            if (f0 != lastF0)
+            {
+                lastF0 = f0;
+                incP = f0 * invFs;
+                incM = incP * ratioValues[knobs.ratio & 15];
+            }
+            lastSemis = semis;
+            semisValid = nearest;
+        }
+#else
         const float f0 = clampf (tuneRootHz * exp2Fast (semis * (1.0f / 12.0f)), 8.0f, 6000.0f);
         if (f0 != lastF0)
         {
@@ -550,6 +611,7 @@ private:
             incP = f0 * invFs;
             incM = incP * ratioValues[knobs.ratio & 15];
         }
+#endif
         // The membrane: each mode's angle a sample (as a share of pi), faded out near the inner Nyquist; worked out again
         // when the pitch has moved 0.02 cents (a drift's slow wander, a bend's fall) or a strike set new decays.
         if (modesDirty || std::fabs (f0 - modeF0) > 1e-5f * modeF0)
@@ -557,7 +619,7 @@ private:
             modesDirty = false;
             modeF0 = f0;
 #if defined(MYSTIK_SP16) && defined(__arm__)
-            if (__builtin_expect (neonMode(), 1))
+            if (__builtin_expect (nearest, 1))
             {
                 const v4 k = vdupq_n_f32 (2.f * incP);
                 tuneModes (vmulq_f32 (vmulq_f32 (k, ratio0), detune0), mr0, mc0, ms0, mw0);
@@ -595,7 +657,16 @@ private:
         const float g = 1.0f + 11.0f * depth * depth;
         foldGain = g * (1.0f / (2.0f * (float) M_PI));
         foldBias = biasKnob * 0.25f; // Symmetry * pi/2, in turns
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        if (! (nearest && foldDcValid && bitsEqual (foldBias, lastFoldBias)))
+        {
+            foldDc = nearest ? sinTurnsNearest (foldBias) : sinTurns (foldBias);
+            lastFoldBias = foldBias;
+            foldDcValid = nearest;
+        }
+#else
         foldDc = sinTurns (foldBias);
+#endif
         const float index = indexKnob * (1.0f + 2.0f * bloomLit);
         pmIndex = std::min (6.0f * index * index, 8.0f) * (1.0f / (2.0f * (float) M_PI));
         pmFeedback = 0.5f * feedbackLevel * feedbackLevel;
@@ -605,8 +676,29 @@ private:
             gateCoefficients();
 
         // Idle: closed, nothing driving it, the membrane still, nothing coming out.
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        bool active = false;
+        if (skinLevel != 0.0f || skinTarget != 0.0f) // Source at 0: no skin
+        {
+            if (exciting)
+                active = true;
+            else if (__builtin_expect (nearest, 1))
+            {
+                const v4 energy = vaddq_f32 (vaddq_f32 (vaddq_f32 (vabsq_f32 (mu0), vabsq_f32 (mv0)), vabsq_f32 (mu1)), vabsq_f32 (mv1));
+                const auto pair = vpadd_f32 (vget_low_f32 (energy), vget_high_f32 (energy));
+                active = vget_lane_f32 (vpadd_f32 (pair, pair), 0) > 1e-7f;
+            }
+            else
+            {
+                const v4 energy = vabs (mu0) + vabs (mv0) + vabs (mu1) + vabs (mv1);
+                active = sum (energy) > 1e-7f;
+            }
+        }
+        skinActive = active;
+#else
         const v4 energy = vabs (mu0) + vabs (mv0) + vabs (mu1) + vabs (mv1);
         skinActive = (exciting || sum (energy) > 1e-7f) && (skinLevel != 0.0f || skinTarget != 0.0f); // Source at 0: no skin
+#endif
         oscOn = oscLevel != 0.0f || oscTarget != 0.0f;                                                   // at 100 %: no oscillator
         if (! skinActive)
             mu0 = mu1 = mv0 = mv1 = splat (0.0f);
@@ -627,6 +719,29 @@ private:
         const float rf = 3.464f * exp2Fast (-1.4f * log2Fast (current)) + 1136.212f;
         if (modeKnob != circuitMode || resKnob != circuitRes)
             circuit = gateCircuit (modeKnob, resKnob), circuitMode = modeKnob, circuitRes = resKnob;
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        const GateResponse r = gateTransfer (rf, circuit);
+        gain = (float) r.gain;
+        // The poles. Real (Q <= 0.5): prewarp each, held under 0.49 of the rate; complex: the pair.
+        const double disc = r.a2 * r.a2 - 4.0 * r.a1 * r.a3;
+        const double toTurns = invTwoPiFs;
+        float g, k;
+        if (disc >= 0.0)
+        {
+            const double root = std::sqrt (disc);
+            const double p1 = 2.0 * r.a1 / (r.a2 + root), p2 = (r.a2 + root) / (2.0 * r.a3); // no cancellation
+            const float g1 = tanPi (std::min ((float) (p1 * toTurns), 0.49f)), g2 = tanPi (std::min ((float) (p2 * toTurns), 0.49f));
+            g = std::sqrt (g1 * g2);
+            k = (g1 + g2) / g;
+        }
+        else
+        {
+            const double w0 = std::sqrt (r.a1 / r.a3);
+            const double q = std::sqrt (r.a1 * r.a3) / r.a2;
+            g = tanPi (std::min ((float) (w0 * toTurns), 0.49f));
+            k = (float) (1.0 / q);
+        }
+#else
         const GateResponse r = gateResponse (rf, circuit);
         gain = (float) r.gain;
         // The poles. Real (Q <= 0.5): prewarp each, held under 0.49 of the rate; complex: the pair.
@@ -646,6 +761,7 @@ private:
             g = tanPi (std::min ((float) (r.w0 * toTurns), 0.49f));
             k = (float) (1.0 / r.q);
         }
+#endif
         a1 = 1.0f / (1.0f + g * (g + k));
         a2 = g * a1;
         a3 = g * a2;
@@ -699,6 +815,9 @@ private:
         for (int i = 0; i < 4; ++i)
             ratio0[i] = b.ratio[i], ratio1[i] = b.ratio[4 + i];
         lastF0 = -1.0f;
+#if defined(MYSTIK_SP16) && defined(__arm__)
+        semisValid = foldDcValid = false;
+#endif
         modesDirty = true;
         gateDirty = true;
         easing = true;
@@ -872,8 +991,20 @@ private:
     float dampedRing = -1;
     float timeRate = 0, lastDecay = -1, lastGlide = -1;
 #if defined(__arm__)
+    static bool bitsEqual (float a, float b)
+    {
+        uint32_t ua, ub;
+        std::memcpy (&ua, &a, 4);
+        std::memcpy (&ub, &b, 4);
+        return ua == ub;
+    }
     int strikeFrames = 0;
     float lastStrike = -1.f;
+    const StrokeShape* crackStroke = nullptr;
+    float crackRate = 0.f;
+    double invTwoPiFs = 1.0 / (2.0 * M_PI * 96000.0);
+    float lastSemis = 0.f, lastFoldBias = 0.f;
+    bool semisValid = false, foldDcValid = false;
 #endif
 #endif
 };

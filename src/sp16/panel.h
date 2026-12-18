@@ -212,9 +212,13 @@ struct Panel
         if (phase == SIXTEEN_TOUCH_DOWN && (x < 0 || x >= w || y < 0 || y >= h)) return false;
         x = std::clamp (x, 0, w - 1) * width / w;
         y = std::clamp (y, 0, h - 1) * height / h;
-        dirty = true;
-        if (phase == SIXTEEN_TOUCH_DOWN) return down (x, y);
+        if (phase == SIXTEEN_TOUCH_DOWN)
+        {
+            dirty = true;
+            return down (x, y);
+        }
         if (drag == Idle) return false;
+        dirty = true;
         if (drag == XY) pad (x, y);
         if (drag == Keys && y >= 216 && x >= 6 && x < 774 && (x - 6) / 48 != step)
             pick ((x - 6) / 48, true);
@@ -257,7 +261,7 @@ struct Panel
 
     void draw (Canvas c, int place) const;
     void performance (Canvas c, int place, bool keys) const;
-    void pattern (Canvas c, int place) const;
+    void pattern (Canvas c, int place, bool headerOnly = false) const;
     void graph (Canvas c) const;
     uint32_t paint (const sixteen_screen_surface_t& s, bool force, sixteen_screen_rect_t* rect, uint32_t max);
 };

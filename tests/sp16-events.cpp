@@ -8,6 +8,8 @@
 #include <thread>
 #include <chrono>
 #include <cassert>
+#include <cmath>
+#include <limits>
 #include <vector>
 
 namespace P = mystik::ParamId;
@@ -1242,6 +1244,163 @@ void noteEnds ()
     }
 }
 
+void scopeResetRace ()
+{
+    Test t;
+    t.set (P::crush, .5);
+    t.start ();
+    t.open ();
+    const auto idle = t.draw ();
+    std::atomic<int> window{0};
+    std::atomic<bool> done{false};
+    std::atomic<bool> ok{true};
+    std::thread ui ([&] {
+        while (!done.load (std::memory_order_acquire))
+        {
+            const int w = window.load (std::memory_order_acquire);
+            if (w & 1)
+            {
+                const auto px = t.draw ();
+                if (window.load (std::memory_order_acquire) == w && different (idle, px, 230, 83, 324, 93))
+                    ok.store (false, std::memory_order_release);
+            }
+            else
+                std::this_thread::yield ();
+        }
+    });
+    auto on = note (CLAP_EVENT_NOTE_ON, 12);
+    for (int i = 0; i < 1000; ++i)
+    {
+        t.run (&on.header);
+        t.run ();
+        t.p->reset (t.p);
+        const int w = i * 2 + 1;
+        window.store (w, std::memory_order_release);
+        t.run ();
+        window.store (w + 1, std::memory_order_release);
+    }
+    done.store (true, std::memory_order_release);
+    ui.join ();
+    expect (ok.load (std::memory_order_acquire), "reset + render race never exposes stale scope samples");
+}
+
+void reactivateClearsWheel ()
+{
+    auto runOnce = [] (bool dirty) {
+        Test t;
+        t.set (P::seqOn, 0);
+        t.set (P::notes, 0);
+        t.set (P::timbre, 0);
+        t.set (P::human, 0);
+        t.set (P::drift, 0);
+        t.set (P::echo, 0);
+        t.set (P::space, 0);
+        t.start ();
+        if (dirty)
+        {
+            clap_event_midi bend{{sizeof bend, 0, 0, CLAP_EVENT_MIDI, 0}, 0, {0xe0, 0x7f, 0x7f}};
+            clap_event_midi mod{{sizeof mod, 0, 0, CLAP_EVENT_MIDI, 0}, 0, {0xb0, 0x01, 127}};
+            auto hit = note (CLAP_EVENT_NOTE_ON, 1);
+            hit.key = 60;
+            t.run (&bend.header, &mod.header);
+            t.run (&hit.header);
+            t.tail (8);
+            t.p->stop_processing (t.p);
+            t.p->deactivate (t.p);
+            assert (t.p->activate (t.p, 44100, 1, 64));
+            t.start ();
+        }
+        std::vector<float> out;
+        auto hit = note (CLAP_EVENT_NOTE_ON, 2);
+        hit.key = 60;
+        t.run (&hit.header);
+        out.insert (out.end (), t.audio[0], t.audio[0] + 64);
+        for (int i = 0; i < 8; ++i)
+        {
+            t.run ();
+            out.insert (out.end (), t.audio[0], t.audio[0] + 64);
+        }
+        return out;
+    };
+    const auto dirty = runOnce (true), clean = runOnce (false);
+    expect (dirty.size () == clean.size () && std::memcmp (dirty.data (), clean.data (), dirty.size () * sizeof (float)) == 0,
+            "reactivation resets MIDI pitch bend and mod wheel");
+}
+
+void defensiveAudioChecks ()
+{
+    // NaN note-on velocity is clamped to 0 and never poisons pad selection or audio output.
+    {
+        auto playPads = [] (double firstVel) {
+            Test t;
+            t.set (P::seqOn, 0);
+            t.set (P::notes, 2);
+            t.set (P::echo, 0);
+            t.set (P::space, 0);
+            t.set (P::human, 0);
+            t.set (P::drift, 0);
+            t.set (P::pitch1, -12);
+            t.set (P::pitch1 + 1, 12);
+            t.start ();
+            auto bad = note (CLAP_EVENT_NOTE_ON, 1);
+            bad.key = 36;
+            bad.velocity = firstVel;
+            auto good = note (CLAP_EVENT_NOTE_ON, 2);
+            good.key = 37;
+            good.velocity = .1;
+            t.run (&bad.header, &good.header);
+            return std::vector<float> (t.audio[0], t.audio[0] + 64);
+        };
+        const auto nanOut = playPads (std::numeric_limits<double>::quiet_NaN ());
+        const auto zeroOut = playPads (0.);
+        bool finite = true;
+        for (float s : nanOut) finite &= std::isfinite (s);
+        expect (finite && std::memcmp (nanOut.data (), zeroOut.data (), nanOut.size () * sizeof (float)) == 0,
+                "NaN velocity on a pad is treated as 0 and loses to a positive-velocity pad");
+    }
+    {
+        Test t;
+        t.set (P::seqOn, 0);
+        t.set (P::notes, 0);
+        t.start ();
+        auto bad = note (CLAP_EVENT_NOTE_ON, 1);
+        bad.key = 60;
+        bad.velocity = std::numeric_limits<double>::quiet_NaN ();
+        t.run (&bad.header);
+        bool finite = true;
+        for (int i = 0; i < 64; ++i) finite &= std::isfinite (t.audio[0][i]) && std::isfinite (t.audio[1][i]);
+        expect (finite, "NaN velocity on a key produces finite audio");
+    }
+    // process clears audio_outputs[0].constant_mask.
+    {
+        Test t;
+        t.start ();
+        float* lr[] = {t.audio[0], t.audio[1]};
+        clap_audio_buffer b{lr, nullptr, 2, 0, 3};
+        clap_event_transport tr{};
+        tr.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE;
+        tr.tempo = 120;
+        t.count = 0;
+        clap_process proc{0, 64, &tr, nullptr, &b, 0, 1, &t.in, &t.out};
+        assert (t.p->process (t.p, &proc) == CLAP_PROCESS_CONTINUE);
+        expect (b.constant_mask == 0, "process clears output constant_mask");
+    }
+    // MIDI CC 120/123 with bit 7 set in data[1]/data[2] stays ordered with note-ons on the same frame.
+    {
+        Test t;
+        t.set (P::hold, .6);
+        t.set (P::decay, 0);
+        t.set (P::echo, 0);
+        t.set (P::space, 0);
+        t.start ();
+        auto on = note (CLAP_EVENT_NOTE_ON, 1);
+        on.key = 60;
+        clap_event_midi cc{{sizeof cc, 0, 0, CLAP_EVENT_MIDI, 0}, 0, {0xb0, uint8_t (120 | 0x80), uint8_t (0 | 0x80)}};
+        t.run (&on.header, &cc.header);
+        expect (t.tail (4) < 1e-6f, "MIDI CC 120 masks & 0x7f when ordering frame-0 events");
+    }
+}
+
 int main (int argc, char** argv)
 {
     assert (argc == 2);
@@ -1321,6 +1480,9 @@ int main (int argc, char** argv)
     bounceDisplay ();
     pitch ();
     concurrent ();
+    scopeResetRace ();
+    reactivateClearsWheel ();
+    defensiveAudioChecks ();
     entry->deinit ();
     dlclose (so);
     return errors != 0;

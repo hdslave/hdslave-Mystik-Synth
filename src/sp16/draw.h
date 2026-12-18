@@ -154,19 +154,22 @@ inline void Panel::performance (Canvas c, int place, bool keys) const
     c.center (109, 199, s, ink, Small);
 }
 
-inline void Panel::pattern (Canvas c, int place) const
+inline void Panel::pattern (Canvas c, int place, bool headerOnly) const
 {
     const int len = num (P::seqMode) == SeqMode::rhythm ? rhythmLength (num (P::rhythm)) : num (P::length);
     constexpr const char* names[] = { "Pitch", "Trig", "Stroke", "Chance" };
     constexpr const char* trigs[] = { "-", "Hit", "Acc", "Slide", "A+S" };
     constexpr Ink laneColors[] = { lilac, pink, amber, cyan };
-    c.text (9, 58, "PLAY", acid);
-    for (int j = 0; j < 4; ++j)
+    if (! headerOnly)
     {
-        const int y = 82 + j * 50;
-        plate (c, { 4, y, 64, 47 }, mix (panel, laneColors[j], 42), panel, rule, 3);
-        c.box (5, y + 6, 2, 35, laneColors[j]);
-        c.center (37, y + 18, names[j], laneColors[j]);
+        c.text (9, 58, "PLAY", acid);
+        for (int j = 0; j < 4; ++j)
+        {
+            const int y = 82 + j * 50;
+            plate (c, { 4, y, 64, 47 }, mix (panel, laneColors[j], 42), panel, rule, 3);
+            c.box (5, y + 6, 2, 35, laneColors[j]);
+            c.center (37, y + 18, names[j], laneColors[j]);
+        }
     }
     for (int i = 0; i < steps; ++i)
     {
@@ -182,7 +185,8 @@ inline void Panel::pattern (Canvas c, int place) const
                picked || playing ? head : panel, picked || playing ? ink : steel, 4);
         c.center (mid, 56, s, playing || picked ? black : i < len ? ink : dim);
         if (i < len) c.box (mid - 13, 73, 26, 3, playing ? black : picked ? ink : tint);
-        if (i && !(i % 4)) c.box (x - 2, 53, 1, 218, steel);
+        if (i && !(i % 4)) c.box (x - 2, 53, 1, headerOnly ? 27 : 218, steel);
+        if (headerOnly) continue;
         for (int j = 0; j < 4; ++j)
         {
             const int y = 82 + j * 50;
@@ -283,8 +287,9 @@ inline void Panel::graph (Canvas c) const
     if (tab == Play)
     {
         // The latest 1024 samples of the dry voice, preserving narrow transients.
-        const auto start = tel.scopeAt.load (std::memory_order_acquire) - 1024;
-        const int missing = 1024 - int (tel.scopeFrames.load (std::memory_order_relaxed));
+        const uint32_t state = tel.scopeState.load (std::memory_order_acquire);
+        const auto start = (state & (Telemetry::scopeSize - 1)) - 1024u;
+        const int missing = 1024 - std::min (1024, int (state >> 16));
         float samples[1024], peak = .12f;
         std::fill_n (samples, missing, 0.f);
         for (int j = missing; j < 1024; ++j)
@@ -359,9 +364,20 @@ inline void Panel::graph (Canvas c) const
         const auto circuit = gateCircuit (val (P::gateMode), val (P::resonance));
         const auto g = gateResponse (ldrOhms (std::max ({ light, openLight (val (P::open)), .002f })), circuit);
         int last = 0;
+        static constexpr int gateFreqCount = 266;
+        struct GateFreqs
+        {
+            double hz[gateFreqCount];
+            GateFreqs()
+            {
+                for (int i = 0; i < gateFreqCount; ++i)
+                    hz[i] = 20 * std::pow (1000., double (i) / (gateFreqCount - 1));
+            }
+        };
+        static const GateFreqs gateFreqs;
         for (int i = 0; i < r.w; ++i)
         {
-            const double hz = 20 * std::pow (1000., double (i) / (r.w - 1));
+            const double hz = r.w == gateFreqCount ? gateFreqs.hz[i] : 20 * std::pow (1000., double (i) / (r.w - 1));
             const int y = r.y + int (std::clamp ((12 - gateDb (g, hz)) / 60., 0., 1.) * (r.h - 22));
             const Ink tint = mix (pink, amber, i * 256 / r.w);
             const int x = r.x + i;
@@ -470,7 +486,7 @@ inline uint32_t Panel::paint (const sixteen_screen_surface_t& s, bool force, six
     else if (tab == Steps)
     {
         if (lastPlace == place) return 0;
-        pattern (c, place);
+        pattern (c, place, true);
         area = { 72, 46, 704, 34 };
     }
     else if (tab == Skin || tab == Fx) return 0;

@@ -353,7 +353,7 @@ struct Notes
                 forgetRestart (n);
             if (count == 256) { allHeld = false; return; }
             live[count++] = { n.note_id, n.channel, n.key };
-            engine.noteOn (n.key, (float) std::clamp (n.velocity, 0., 1.), n.note_id, n.channel);
+            engine.noteOn (n.key, n.velocity >= 0. ? (float) std::min (n.velocity, 1.) : 0.f, n.note_id, n.channel);
             return;
         }
         allHeld = false;

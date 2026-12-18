@@ -66,7 +66,7 @@ SP16_FLAGS := -O3 -ffp-contract=fast -fno-math-errno -fno-trapping-math -fno-exc
 SP16_COMMON := -std=c++17 $(WARN) -DMYSTIK_SP16 -Ithird_party/clap/include -Ithird_party/sp16plugins -Isrc
 SP16_DEPS := $(HEADERS) $(wildcard src/sp16/*.h third_party/sp16plugins/sixteen/*.h) Makefile
 SP16_RUN := qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot
-.PHONY: sp16 sp16-preview sp16-test
+.PHONY: sp16 sp16-preview sp16-test sp16-sanitize
 sp16: $(OUT)/Mystik-sp16.clap
 sp16-preview: $(OUT)/preview/Mystik.clap
 
@@ -78,7 +78,7 @@ $(OUT)/preview/Mystik.clap: $(SOURCES) $(SP16_DEPS) src/exports.map
 	@mkdir -p $(@D)
 	$(CXX) $(SP16_FLAGS) $(SP16_COMMON) $(SOURCES) $(LDFLAGS) -o $@
 
-$(OUT)/sp16/%: tests/%.cpp tests/png.h $(SP16_DEPS)
+$(OUT)/sp16/%: tests/%.cpp tests/png.h tests/wav.h $(SP16_DEPS)
 	@mkdir -p $(@D)
 	$(SP16_CXX) $(SP16_CPU) $(SP16_COMMON) -Wno-psabi -O2 $< -static-libstdc++ -static-libgcc -ldl -o $@
 
@@ -92,6 +92,16 @@ sp16-test: sp16 $(OUT)/sp16/sp16-events $(OUT)/sp16/panel $(OUT)/sp16/fingerprin
 	$(SP16_RUN) $(OUT)/sp16/sp16-events $(OUT)/Mystik-sp16.clap
 	$(SP16_RUN) $(OUT)/sp16/panel $(OUT)/Mystik-sp16.clap $(OUT)/sp16
 	$(SP16_RUN) $(OUT)/sp16/fingerprint $(OUT)/Mystik-sp16.clap tests/fingerprint-sp16.txt > $(OUT)/sp16/render.txt
+
+sp16-sanitize: $(SOURCES) $(SP16_DEPS) tests/sp16-events.cpp tests/panel.cpp tests/png.h tests/wav.h
+	@mkdir -p $(OUT)/san-sp16
+	$(CXX) $(SAN) $(SP16_COMMON) -fPIC -shared $(SOURCES) -o $(OUT)/san-sp16/Mystik.clap
+	$(CXX) $(SAN) $(SP16_COMMON) -pthread tests/sp16-events.cpp -ldl -o $(OUT)/san-sp16/sp16-events
+	$(CXX) $(SAN) $(SP16_COMMON) tests/panel.cpp -ldl -o $(OUT)/san-sp16/panel
+	ASAN_OPTIONS=abort_on_error=1:detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_stacktrace=1 \
+	    $(OUT)/san-sp16/sp16-events $(OUT)/san-sp16/Mystik.clap
+	ASAN_OPTIONS=abort_on_error=1:detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_stacktrace=1 \
+	    $(OUT)/san-sp16/panel $(OUT)/san-sp16/Mystik.clap $(OUT)/san-sp16
 
 .PHONY: sp16-parity sp16-audio-parity
 sp16-audio-parity: SP16_COMPARE := --audio

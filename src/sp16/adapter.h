@@ -68,12 +68,16 @@ void commitInput (Plugin& p, unsigned previous)
         ui.pixels.reset();
         return;
     }
+    ui.cancel();
+    commitInput (p, ui.current());
     ui.w = width;
     ui.h = height;
     ui.pixels.reset (new (std::nothrow) uint32_t[sp16::width * sp16::height]);
     if (!ui.pixels)
     {
         ui.visible.store (false, std::memory_order_release);
+        ui.cancel();
+        commitInput (p, ui.current());
         return;
     }
     ui.dirty = true;
@@ -125,7 +129,12 @@ uint32_t renderPanel (const void* plugin, const sixteen_screen_surface_t* s, boo
 }
 const sixteen_plugin_screen_t v2 {
     sizeof (sixteen_plugin_screen_t), SIXTEEN_SCREEN_VERSION,
-    [] (const void*, uint16_t* w, uint16_t* h) { *w = sp16::width; *h = sp16::height; return true; },
+    [] (const void*, uint16_t* w, uint16_t* h) {
+        if (! w || ! h) return false;
+        *w = sp16::width;
+        *h = sp16::height;
+        return true;
+    },
     openPanel, closePanel, renderPanel, panelTouch, panelTurn, panelPush
 };
 

@@ -96,6 +96,8 @@ inline float wholeTurns (float phase)
 }
 
 #if defined(MYSTIK_SP16) && defined(__arm__)
+[[gnu::cold, gnu::noinline]] inline float sinTurnsSlow (float x) { return sinTurns (x); }
+
 // The normal SP-16 span runs with nearest-even rounding. VCVTR uses
 // FPSCR, so the non-default modes keep the scalar roundIntegral path.
 // Preserve signed zero and the sysroot's upper binades.
@@ -110,7 +112,7 @@ inline float wholeTurns (float phase)
         // original -0 minus -0 is +0. Restore that exact residual.
         return sinPi (2.f * ((x - rounded) + 0.f));
     }
-    return sinTurns (x);
+    return sinTurnsSlow (x);
 }
 #endif
 
@@ -194,6 +196,18 @@ inline void clearAudio (float* dst, uint32_t frames)
 #endif
     std::memset (dst, 0, sizeof (float) * frames);
 }
+
+#if defined(__arm__)
+inline void copyAudio (float* dst, const float* src, uint32_t frames)
+{
+    if (frames == 64)
+    {
+        for (unsigned i = 0; i < 64; i += 4) vst1q_f32 (dst + i, vld1q_f32 (src + i));
+        return;
+    }
+    for (uint32_t i = 0; i < frames; ++i) dst[i] = src[i];
+}
+#endif
 #endif
 
 // --- Half-band decimator ---------------------------------------------------------------------------------------

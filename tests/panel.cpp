@@ -242,7 +242,8 @@ int main (int argc, char** argv)
     const auto* screen = static_cast<const sixteen_plugin_screen_t*> (p->get_extension (p, SIXTEEN_EXT_SCREEN));
     const auto* legacy = static_cast<const sixteen_plugin_screen_v1_t*> (p->get_extension (p, SIXTEEN_EXT_SCREEN_V1));
     const auto* presets = static_cast<const clap_plugin_preset_load*> (p->get_extension (p, CLAP_EXT_PRESET_LOAD));
-    CHECK (params && screen && legacy && remote && presets);
+    const auto* state = static_cast<const clap_plugin_state*> (p->get_extension (p, CLAP_EXT_STATE));
+    CHECK (params && screen && legacy && remote && presets && state);
     CHECK (params->count (p) == P::count && remote->count (p) == 28);
     bool mapped[P::count] {};
     clap_remote_controls_page bank {};
@@ -481,8 +482,80 @@ int main (int argc, char** argv)
         CHECK (!screen->selector_push (p) && !paint (true));
         screen->on_close (p);
     }
+    // Defensive screen checks: preferred_size null guards, Idle touch dirty flag, valid re-entry ends drag,
+    // reset clears shownBits, and inactive preset/state load requests flush for cancelled drag.
+    {
+        uint16_t pw = 0, ph = 0;
+        CHECK (! screen->preferred_size (p, nullptr, &ph));
+        CHECK (! screen->preferred_size (p, &pw, nullptr));
+        CHECK (screen->preferred_size (p, &pw, &ph) && pw == 780 && ph == 285);
+        screen->on_open (p, 780, 285);
+        CHECK (paint (true));
+        CHECK (paint (false) == 0);
+        frame[0] ^= 1;
+        CHECK (! screen->touch (p, SIXTEEN_TOUCH_MOVE, 100, 100));
+        CHECK (! screen->touch (p, SIXTEEN_TOUCH_UP, 100, 100));
+        CHECK (paint (false) == 0);
+        CHECK (paint (true) == 1);
+        tab (0);
+        CHECK (screen->touch (p, 0, 236, 160) && screen->touch (p, 1, 300, 120));
+        render (64, false);
+        CHECK (! events.closed());
+        screen->on_open (p, 780, 285);
+        render (64, false);
+        CHECK (events.closed());
+        CHECK (presets->from_location (p, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, "turing-acid"));
+        render (1024, true);
+        p->reset (p);
+        CHECK (paint (true));
+        redraws = 0;
+        render (64, false);
+        CHECK (redraws == 0);
+        screen->on_close (p);
+    }
     p->stop_processing (p);
     p->deactivate (p);
+    {
+        std::vector<uint8_t> saved;
+        clap_ostream ost { &saved, [] (const clap_ostream* s, const void* buf, uint64_t sz) -> int64_t {
+            auto* v = static_cast<std::vector<uint8_t>*> (s->ctx);
+            const auto* b = static_cast<const uint8_t*> (buf);
+            v->insert (v->end(), b, b + sz);
+            return (int64_t) sz;
+        } };
+        CHECK (state->save (p, &ost));
+        struct Read { const std::vector<uint8_t>& buf; size_t pos = 0; };
+        clap_input_events emptyIn { nullptr, [] (const clap_input_events*) { return 0u; },
+                                    [] (const clap_input_events*, uint32_t) -> const clap_event_header* { return nullptr; } };
+        screen->on_open (p, 780, 285);
+        auto openDrag = [&] {
+            tab (0);
+            CHECK (screen->touch (p, 0, 236, 160) && screen->touch (p, 1, 300, 120));
+            params->flush (p, &emptyIn, &events.out);
+            CHECK (! events.closed());
+        };
+        openDrag();
+        unsigned flushesBefore = flushes;
+        CHECK (presets->from_location (p, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, "mystik"));
+        CHECK (flushes > flushesBefore);
+        params->flush (p, &emptyIn, &events.out);
+        CHECK (events.closed());
+        openDrag();
+        flushesBefore = flushes;
+        Read rd { saved };
+        clap_istream ist { &rd, [] (const clap_istream* s, void* buf, uint64_t sz) -> int64_t {
+            auto* r = static_cast<Read*> (s->ctx);
+            const uint64_t n = std::min<uint64_t> (sz, r->buf.size() - r->pos);
+            if (n) std::memcpy (buf, r->buf.data() + r->pos, (size_t) n);
+            r->pos += (size_t) n;
+            return (int64_t) n;
+        } };
+        CHECK (state->load (p, &ist));
+        CHECK (flushes > flushesBefore);
+        params->flush (p, &emptyIn, &events.out);
+        CHECK (events.closed());
+        screen->on_close (p);
+    }
     p->destroy (p);
     CHECK (playPads (factory, 1) == playPads (factory, 256));
     flushSeed (factory);

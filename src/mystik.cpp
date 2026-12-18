@@ -653,6 +653,11 @@ void setAll (Plugin& p, const float* values)
         p.host->request_callback (p.host);
     requestPaint (p);
 #ifdef MYSTIK_SP16
+    if (! p.active && p.panel.queue.pending)
+    {
+        p.panel.queue.pending = false;
+        if (p.hostParams && p.hostParams->request_flush) p.hostParams->request_flush (p.host);
+    }
     if (p.host->request_process) p.host->request_process (p.host);
 #endif
 }
@@ -812,6 +817,7 @@ void clearDisplay (Plugin& p)
     p.panel.tail = 0;
     p.shownPlace = -1;
     p.shownStrikes = p.engine.strikeCount();
+    p.shownBits = p.engine.patternBits();
 }
 #endif
 
@@ -823,6 +829,8 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t 
     p.engine.prepare (rate, maxFrames);
 #ifdef MYSTIK_SP16
     p.notes.reset();
+    p.engine.wheel (0, 0);
+    p.mod = p.bend = 0;
     p.nextPaint = (unsigned) (rate / 25.);
     p.panel.interval = p.nextPaint;
     clearDisplay (p);
@@ -928,6 +936,9 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     if (process->audio_outputs_count < 1 || ! process->audio_outputs || process->audio_outputs[0].channel_count < 1
         || ! process->audio_outputs[0].data32 || ! process->audio_outputs[0].data32[0])
         return CLAP_PROCESS_ERROR;
+#ifdef MYSTIK_SP16
+    process->audio_outputs[0].constant_mask = 0;
+#endif
     float* left = process->audio_outputs[0].data32[0];
     float* right = process->audio_outputs[0].channel_count > 1 ? process->audio_outputs[0].data32[1] : nullptr;
 
@@ -970,7 +981,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         const uint8_t status = data[0] & 0xf0;
 #ifdef MYSTIK_SP16
         // All Sound Off and All Notes Off must stay ordered with note-ons.
-        if (status == 0xb0 && (data[1] == 120 || data[1] == 123) && ! data[2]) return false;
+        if (status == 0xb0 && ((data[1] & 0x7f) == 120 || (data[1] & 0x7f) == 123) && ! (data[2] & 0x7f)) return false;
 #endif
         return status != 0x80 && status != 0x90; // the wheel and CCs set; MIDI notes play
     };

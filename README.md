@@ -17,7 +17,7 @@
 
 ## SP-16 touchscreen edition
 
-[**Mystik 0.4.1-sp16.15** · Install and play](docs/sp16/README.md)
+[**Mystik 0.4.1-sp16.16** · Install and play](docs/sp16/README.md)
 
 [![SP-16 PLAY with gesture pad and live waveform](docs/sp16/play.webp)](docs/sp16/README.md)
 [![SP-16 STEPS with four directly editable lanes](docs/sp16/steps.webp)](docs/sp16/README.md)
@@ -50,7 +50,7 @@ Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melo
   swing does (a talking drum's), no two hits quite alike (Human), all mixed with a complex oscillator (phase
   modulation by a second sine, feedback from the gate, a wavefolder) that the gate's light can open further (Bloom).
 - **The sequencer** can be off; on, it plays 16 steps (pitch as a scale degree, trig, stroke, chance) as Pattern,
-  Euclid, Turing, Automaton, Bounce or Rhythm (14 traditional timelines from tresillo to teental), with slides,
+  Euclid, Turing, Automaton, Bounce or Rhythm (15 traditional timelines from tresillo to teental), with slides,
   303-style accents that build on each other, swing, density, rotation, mutation, twelve scales (Pelog and Slendro
   microtonal), a seed and Regenerate. While it is on, pads 1-16 play its steps in every bank, so a pattern can be heard step by step.
 - **The effects**: Drive, Crush, a ping-pong Echo synced to the tempo with Absorb in its loop, Space (a spring-like
@@ -282,6 +282,41 @@ For comparisons across an intentional redesign such as sp16.7 to sp16.8, use
 images changed and still checks audio, presets, host redraw requests and dirty bounds.
 
 #### SP-16 performance and compatibility
+
+Version 0.4.1-sp16.16 fixes several edge cases and reduces Cortex-A9 DSP and UI paint cost
+without changing any audio fingerprint or panel pixel.
+
+- Packs the scope ring write cursor and valid-frame count into a single release/acquire
+  atomic (`scopeState`) cleared by `hiddenPanel()` and `clearDisplay()`, eliminating a
+  ring-buffer race across `reset()` and `on_open`.
+- Requests a host parameter flush when an inactive `stateLoad()` or preset load cancels an
+  open panel drag (`CLAP_EVENT_PARAM_GESTURE_END`).
+- Resets `Voice::skippedTicks`, MIDI pitch bend and mod wheel on `pluginActivate()`, and
+  syncs `shownBits` in `clearDisplay()`.
+- Clears `audio_outputs[0].constant_mask`, masks `& 0x7f` on frame-0 MIDI CC 120/123
+  checks, clamps `CLAP_EVENT_NOTE_ON` velocity NaN-safely, null-checks `preferred_size`,
+  cancels any open drag on `on_open` re-entry or allocation failure, and avoids marking
+  `dirty` on ignored idle touch moves.
+- Replaces the `std::ceil` libm call in `Engine::render()`, outlines the cold
+  `sinTurnsNearest` fallback, checks membrane energy with NEON in `Voice::control()`,
+  caches stroke-only `burstCoef` and crack SVF coefficients, latches unchanged `foldDc`
+  and `exp2Fast(semis)`, precomputes `1 / (2 pi fs)` and defers `gateResponse` pole
+  `sqrt`s to complex poles, simplifies `Effects::tank()` HPF to scalar with NEON
+  `vmla_n_f32`, gates `driveMakeup`/`retime()` in `Effects::set()`, replaces `memcpy` in
+  stereo `Effects::process()` with a NEON/scalar copy, and skips unchanged lane rows on
+  partial `Steps` repaints while caching the 266 Gate log frequencies.
+
+Measured on the 26-workload Cortex-A9 QEMU fixture at 44.1 kHz (64-frame blocks; baseline
+`0.4.1-sp16.15` SHA-256 `25b1e4db74f9554731337f9ff873d35f67b325cc5d823169f849a24ae110e6bb`,
+`0.4.1-sp16.16` SHA-256 `1fba127782a31ad4272cb73959163f84b39ed867a930aef8ba60d1e1f4b719a7`):
+all 26 stereo hashes match bit-for-bit. Typical mean fell from 63,442.0 to 60,689.7
+instructions (peak 98,658 to 96,450), Acid mean from 60,501.0 to 56,783.4, 16 Rolls peak
+from 161,557 to 158,627, split-1 mean from 116,721.3 to 106,758.3, volume-1 mean from
+125,011.1 to 113,128.1, and the 1,104-block follow-up (`passage`) peak from 93,951 to
+91,113 (idle 478 to 481). On the `dense` callback (block 128, peak 92,260 to 90,029),
+the 32 KiB L1 model counted 299 distinct data lines (down from 301), 100 L1 instruction
+misses (down from 102), and 137 / 132 L1 data misses on the short / long stacks (up from
+121 / 122). Physical SP-16 timing and listening remain unverified.
 
 Version 0.4.1-sp16.15 fixes three more cases found in review. None changes the
 fingerprints.
@@ -533,6 +568,7 @@ Unit binary SHA-256 values
 - sp16.13 `05bcc2bc71e8124e6c2d5d2495a53bd18866f50c0ba6c5be21185d90c6c6bdb7`
 - sp16.14 `35a869ec38308a0ecf43bb173cc44329651946d4870a3338db7b90a946739feb`
 - sp16.15 `25b1e4db74f9554731337f9ff873d35f67b325cc5d823169f849a24ae110e6bb`
+- sp16.16 `1fba127782a31ad4272cb73959163f84b39ed867a930aef8ba60d1e1f4b719a7`
 
 #### Packaging
 
@@ -542,8 +578,8 @@ on the desktop. The ZIP installs only the instrument and its documentation.
 
 ```sh
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$KIT/build-unit/conformance/sp16plugins-check" --unit -j 2 --timeout 1800 build/Mystik-sp16.clap
-tools/package-sp16.sh "$KIT" build/Mystik-sp16.clap build/Mystik-0.4.1-sp16.15.zip
-"$KIT/build/conformance/sp16plugins-check" --zip build/Mystik-0.4.1-sp16.15.zip
+tools/package-sp16.sh "$KIT" build/Mystik-sp16.clap build/Mystik-0.4.1-sp16.16.zip
+"$KIT/build/conformance/sp16plugins-check" --zip build/Mystik-0.4.1-sp16.16.zip
 ```
 
 For the Linux desktop host, `make sp16-preview` builds the same interface for the

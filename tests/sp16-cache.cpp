@@ -78,5 +78,14 @@ int main()
             ++compared;
         }
     std::printf ("SP-16 caches: %d voices agree after a rounding-mode change\n", compared);
+    {
+        mystik::Voice v;
+        v.prepare (44100);
+        float out[64] {};
+        v.run (out, 64);
+        assert (v.skippedTicks > 0);
+        v.reset();
+        assert (v.skippedTicks == 0);
+    }
     return 0;
 }

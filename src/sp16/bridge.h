@@ -395,6 +395,22 @@ struct Notes
             {
                 if (newestRemoved || rawNotes) engine.rebindKeys (live, count, rawNotes);
             }
+            else if (rawNotes)
+            {
+                // No CLAP sibling remains, but a raw key may still hold this pitch. forget() by key would
+                // take whichever entry was remembered first (possibly the raw one), leaving the released
+                // CLAP entry held and Hold stuck on it. Drop the released strikes by identity first; if a
+                // raw strike still holds the pitch, the drum keeps sounding from it now (owner/sounding move
+                // to it, as a slide-back strike does) so its note-off ends Hold.
+                engine.forgetSource (target);
+                if (! engine.keyHeld (target.key))
+                {
+                    if (cut) engine.forgetChokedKey (target.key);
+                    else engine.noteOff (target.key);
+                }
+                else if (engine.ownerKey () == target.key && engine.soundingIs (target))
+                    engine.adoptHeld (target.key);
+            }
             else if (cut) engine.forgetChokedKey (target.key);
             else engine.noteOff (target.key);
             return;

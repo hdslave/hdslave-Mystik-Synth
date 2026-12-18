@@ -58,6 +58,7 @@ void commitInput (Plugin& p, unsigned previous)
 
 [[gnu::cold]] void openPanel (const void* plugin, uint16_t width, uint16_t height)
 {
+    if (plugin == nullptr) return;
     auto& p = of (static_cast<const clap_plugin*> (plugin));
     auto& ui = p.panel;
     if (!width || !height || width > sp16::width || height > sp16::height)
@@ -88,6 +89,7 @@ void commitInput (Plugin& p, unsigned previous)
 
 void closePanel (const void* plugin)
 {
+    if (plugin == nullptr) return;
     auto& p = of (static_cast<const clap_plugin*> (plugin));
     auto& ui = p.panel;
     ui.visible.store (false, std::memory_order_release);
@@ -98,6 +100,7 @@ void closePanel (const void* plugin)
 
 bool panelTouch (const void* plugin, int32_t phase, int32_t x, int32_t y)
 {
+    if (plugin == nullptr) return false;
     auto& p = of (static_cast<const clap_plugin*> (plugin));
     const auto before = p.panel.current();
     if (! p.panel.touch (phase, x, y)) return false;
@@ -106,6 +109,7 @@ bool panelTouch (const void* plugin, int32_t phase, int32_t x, int32_t y)
 }
 bool panelTurn (const void* plugin, int32_t delta)
 {
+    if (plugin == nullptr) return false;
     auto& p = of (static_cast<const clap_plugin*> (plugin));
     const auto before = p.panel.current();
     if (! p.panel.turn (delta)) return false;
@@ -114,6 +118,7 @@ bool panelTurn (const void* plugin, int32_t delta)
 }
 bool panelPush (const void* plugin)
 {
+    if (plugin == nullptr) return false;
     auto& p = of (static_cast<const clap_plugin*> (plugin));
     if (! p.panel.pixels) return false;
     p.panel.audition = p.panel.step;
@@ -124,7 +129,7 @@ bool panelPush (const void* plugin)
 uint32_t renderPanel (const void* plugin, const sixteen_screen_surface_t* s, bool force,
                       sixteen_screen_rect_t* dirty, uint32_t count)
 {
-    if (! s || s->struct_size < sizeof (*s) || s->version < SIXTEEN_SCREEN_VERSION) return 0;
+    if (plugin == nullptr || ! s || s->struct_size < sizeof (*s) || s->version < SIXTEEN_SCREEN_VERSION) return 0;
     return of (static_cast<const clap_plugin*> (plugin)).panel.paint (*s, force, dirty, count);
 }
 const sixteen_plugin_screen_t v2 {
@@ -148,6 +153,7 @@ bool legacyRender (const void* plugin, const sixteen_screen_surface_v1_t* f, boo
 }
 bool legacyKnobs (const void* plugin, uint32_t* ids, char* title)
 {
+    if (plugin == nullptr || ids == nullptr || title == nullptr) return false;
     clap_remote_controls_page r {};
     if (! sp16::bank (of (static_cast<const clap_plugin*> (plugin)).panel.current(), r)) return false;
     std::copy_n (r.param_ids, 6, ids);

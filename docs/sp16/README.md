@@ -1,6 +1,6 @@
 # hdslave Mystik for SP-16
 
-**0.4.1-sp16.16** · Hand drum, complex oscillator and six-mode sequencer
+**0.4.1-sp16.17** · Hand drum, complex oscillator and six-mode sequencer
 
 Unzip the SP-16 package at the root of your plug-in USB stick. The instrument lives at
 `Plugins/Mystik.clap`. In DriftOS, load **hdslave Mystik** on a plug-in track and open its panel.

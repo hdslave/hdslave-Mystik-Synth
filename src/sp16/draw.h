@@ -197,13 +197,17 @@ inline void Panel::pattern (Canvas c, int place, bool headerOnly) const
             if (j == 0)
             {
                 format (id, s);
-                // Cents and the full note name stay on the first encoder.
-                if (std::strchr (s, 'c'))
-                    for (char* at = s + std::strlen (s); at > s; )
+                // Cents and the full note name stay on the first encoder. Strip only a signed cents tail
+                // (digits then 'c'); a negative octave's own '-' (C-1) is part of the name.
+                {
+                    const size_t len = std::strlen (s);
+                    if (len > 1 && s[len - 1] == 'c')
                     {
-                        --at;
-                        if (*at == '+' || *at == '-') { *at = 0; break; }
+                        size_t at = len - 1;
+                        while (at > 0 && s[at - 1] >= '0' && s[at - 1] <= '9') --at;
+                        if (at > 0 && (s[at - 1] == '+' || s[at - 1] == '-')) s[at - 1] = '\0';
                     }
+                }
                 const int shift = (num (id) * 17) / 21;
                 c.box (x + 3, y + 32, 36, 5, black);
                 c.box (mid, y + 29, 1, 11, dim);

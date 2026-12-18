@@ -113,6 +113,10 @@ struct Plugin
     // Regenerate and the remaining bits are the audition step plus one.
     std::atomic<uint64_t> panelPress { 0 }, auditionAt { 0 };
     bool seedPending = false; // audio thread, including flush while active
+    // A host value that arrived while a load held its rows (publish refused): replayed once the load
+    // settles and the row takes the settled serial, so the value is not dropped under the load.
+    float heldValue[paramCount] {};
+    bool heldSet[paramCount] {};
 #else
     // Melodee's page. Values it sets are told to the host from the next process or flush (outgoing); its buttons and
     // the step it plays act at the next block (presses, audition), if they are fresh.
@@ -125,6 +129,7 @@ struct Plugin
     RowBits reports;
     std::atomic<int> audition { -1 };
 #endif
+    int reportRefusals = 0; // consecutive refused-report calls; bounds askToReport (see there)
     std::atomic<uint64_t> pressedAt { 0 };
     bool valuesMoved = false;
     float bend = 0.0f, mod = 0.0f; // MIDI pitch bend (semitones) and mod wheel
@@ -188,9 +193,17 @@ bool pushValue (const clap_output_events* out, uint32_t time, clap_id id, double
 }
 
 // A report the host refused waits for its next call: ask for one, since a host may not run a sleeping instrument.
-// Never asked from an inactive flush with no output queue (keepReport).
-void askToReport (const Plugin& p)
+// Never asked from an inactive flush with no output queue (keepReport). Bounded like the NOTE_END patience in
+// sp16/bridge.h: after `reportPatience` consecutive refusals the asking stops (kept reports still ride the
+// next host-initiated call), so a permanently refusing host cannot keep the plug-in awake forever. The
+// counter is audio-side only and clears on any successful drain (tellHost/reportSeed success paths reset it
+// through noteReportSent()).
+constexpr int reportPatience = 64;
+void askToReport (Plugin& p)
 {
+    if (p.reportRefusals >= reportPatience)
+        return;
+    ++p.reportRefusals;
     if (p.host == nullptr)
         return;
     if (p.active)
@@ -207,7 +220,10 @@ void askToReport (const Plugin& p)
 void tellHost (Plugin& p, const clap_output_events* out, const clap_input_events* in)
 {
 #ifdef MYSTIK_SP16
-    if (! p.panel.queue.drain (out, in, p.values) && (p.active || out)) askToReport (p);
+    if (p.panel.queue.drain (out, in, p.values))
+        p.reportRefusals = 0;
+    else if (p.active || out)
+        askToReport (p);
 #else
     (void) in;
     if (out == nullptr || ! p.outgoing.any())
@@ -226,6 +242,8 @@ void tellHost (Plugin& p, const clap_output_events* out, const clap_input_events
     }
     if (refused)
         askToReport (p);
+    else
+        p.reportRefusals = 0;
 #endif
 }
 
@@ -235,7 +253,7 @@ void reportSeed (Plugin& p, const clap_output_events* out, uint32_t time)
 {
     const auto v = p.values[paramIndex (ParamId::seed)].load (std::memory_order_relaxed);
     if (pushValue (out, time, ParamId::seed, v, CLAP_EVENT_DONT_RECORD))
-        p.seedPending = false;
+        p.seedPending = false, p.reportRefusals = 0;
     else if (out || p.active)
         askToReport (p);
 }
@@ -306,6 +324,8 @@ void tellReports (Plugin& p, const clap_output_events* out, uint32_t time, bool 
     }
     if (refused && (out != nullptr || p.active))
         askToReport (p);
+    else if (!refused)
+        p.reportRefusals = 0;
 }
 
 #endif
@@ -334,7 +354,7 @@ bool paramsInfo (const clap_plugin*, uint32_t index, clap_param_info* info)
 bool paramsValue (const clap_plugin* plugin, clap_id id, double* value)
 {
     const int index = paramIndex (id);
-    if (index < 0)
+    if (index < 0 || value == nullptr)
         return false;
     *value = of (plugin).values[index].load (std::memory_order_relaxed);
     return true;
@@ -343,7 +363,7 @@ bool paramsValue (const clap_plugin* plugin, clap_id id, double* value)
 bool paramsToText (const clap_plugin* plugin, clap_id id, double value, char* text, uint32_t size)
 {
     const int index = paramIndex (id);
-    if (index < 0 || size == 0)
+    if (index < 0 || size == 0 || text == nullptr)
         return false;
     formatParam (paramTable[index], (float) value, text, size, contextOf (of (plugin)));
     return true;
@@ -378,9 +398,19 @@ void midi (Plugin& p, const uint8_t* data)
     switch (status)
     {
         case 0x90:
+#ifdef MYSTIK_SP16
+            if (b > 0) { p.engine.noteOn (a, (float) b / 127.0f, -2, int16_t (data[0] & 15)); break; }
+#else
             if (b > 0) { p.engine.noteOn (a, (float) b / 127.0f); break; }
+#endif
             [[fallthrough]];
-        case 0x80: p.engine.noteOff (a); break;
+        case 0x80:
+#ifdef MYSTIK_SP16
+            p.engine.noteOffSource ({ -2, int16_t (data[0] & 15), int16_t (a) });
+#else
+            p.engine.noteOff (a);
+#endif
+            break;
         case 0xe0: p.bend = ((float) ((b << 7) | a) - 8192.0f) / 8192.0f * 2.0f, p.engine.wheel (p.bend, p.mod); break;
         case 0xb0:
             if (a == 1)
@@ -418,7 +448,8 @@ void handle (Plugin& p, const clap_event_header* e, const clap_output_events* ou
                 // Keep a host switch where it was set (SPEC 6.6). Only the
                 // rising edge regenerates. Restoring a state never fires it.
                 if (value > p.applied[index]) p.engine.press (info.id);
-                p.values[index].publish (value, p.settled);
+                if (! p.values[index].publish (value, p.settled))
+                    p.heldValue[index] = value, p.heldSet[index] = true;
                 p.applied[index] = value;
                 (void) out;
                 (void) lastFrame;
@@ -435,7 +466,8 @@ void handle (Plugin& p, const clap_event_header* e, const clap_output_events* ou
             }
             const bool moved = p.applied[index] != value;
 #ifdef MYSTIK_SP16
-            p.values[index].publish (value, p.settled);
+            if (! p.values[index].publish (value, p.settled))
+                p.heldValue[index] = value, p.heldSet[index] = true;
 #else
             p.values[index].store (value, std::memory_order_relaxed);
 #endif
@@ -499,6 +531,16 @@ void applyMainChanges (Plugin& p)
                     p.applied[i] = snapshot[i], p.engine.set (paramTable[i].id, snapshot[i]);
             if (serial != p.settled)
                 p.engine.settle(), p.settled = serial;
+            // Host values refused under the load land now, on top of the loaded ones: the held host value
+            // itself (not the loaded snapshot) is what was refused publish under the load.
+            for (uint32_t i = 0; i < paramCount; ++i)
+                if (p.heldSet[i])
+                {
+                    p.heldSet[i] = false;
+                    p.values[i].publish (p.heldValue[i], p.settled);
+                    p.applied[i] = p.heldValue[i];
+                    p.engine.set (paramTable[i].id, p.heldValue[i]);
+                }
         }
     }
 }
@@ -514,7 +556,14 @@ void publishSeed (Plugin& p)
         p.applied[index] = seedValue;
         // Keep applied in step with the engine even if a later preset
         // won the race. Its Seed will be restored on the next snapshot.
-        p.seedPending = p.values[index].publish (seedValue, p.settled);
+        // seedPending means "a Seed report is owed": on success reportSeed
+        // pushes the row and clears it. On refusal (a load holds the row)
+        // the report stays owed (seedPending) and retries next call, when
+        // the row has settled: unlike a host value, a regenerated Seed must
+        // NOT be held onto the load, or it would overwrite the preset's
+        // Seed at settle (the preset wins over a pending Regenerate).
+        p.values[index].publish (seedValue, p.settled);
+        p.seedPending = true;
 #else
         p.values[index].store (seedValue, std::memory_order_relaxed);
         p.applied[index] = seedValue;
@@ -628,6 +677,8 @@ void setAll (Plugin& p, const float* values)
     p.panel.cancel();
     p.panel.queue.edited = false;
     p.panel.queue.generation.fetch_add (1, std::memory_order_release);
+    for (uint32_t i = 0; i < paramCount; ++i)
+        p.heldSet[i] = false; // a refused host value from an earlier patch does not ride this load
     const auto serial = p.loadSerial.fetch_add (1, std::memory_order_acq_rel) + 2;
     p.panelPress.store (0, std::memory_order_relaxed);
 #else
@@ -1277,6 +1328,7 @@ const melodee_screen_t screenExtension { screenDraw, screenInput, screenControls
 #endif
 const void* pluginExtension (const clap_plugin*, const char* id)
 {
+    if (id == nullptr) return nullptr;
 #ifdef MYSTIK_SP16
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &v2;
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &v1;
@@ -1374,6 +1426,7 @@ bool entryInit (const char*) { return true; }
 void entryDeinit() {}
 const void* entryFactory (const char* id)
 {
+    if (id == nullptr) return nullptr;
     if (std::strcmp (id, CLAP_PLUGIN_FACTORY_ID) == 0) return &factory;
     if (std::strcmp (id, CLAP_PRESET_DISCOVERY_FACTORY_ID) == 0 || std::strcmp (id, CLAP_PRESET_DISCOVERY_FACTORY_ID_COMPAT) == 0)
         return &presetFactory;

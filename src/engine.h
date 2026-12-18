@@ -210,7 +210,11 @@ public:
             // Played when its frame's audio starts, after whatever else came on that frame (knobs, the transport,
             // keys): of two pads on one frame the louder plays, once (on a tie the later), and a step the sequence
             // plays on that frame wins.
+#ifdef MYSTIK_SP16
+            forgetExact (source);
+#else
             forget (key);
+#endif
             remember (source);
             if (padStep < 0 || velocity >= padVelocity)
             {
@@ -224,7 +228,12 @@ public:
         }
         applyKnobs();
         // The same key again without a note off between (a sequencer's repeated note): it starts again, not a slide.
+        // Source-exact on SP-16: a raw sibling on this pitch keeps its hold (mixed dialects).
+#ifdef MYSTIK_SP16
+        forgetExact (source);
+#else
         forget (key);
+#endif
         owner = key;
 #ifdef MYSTIK_SP16
         sounding = source;
@@ -385,6 +394,86 @@ public:
         // for instance when an older flam has just fired.
         if (owner == key) owner = -1, voice.release();
     }
+    // Drop strikes of one address from the held stack, raw entries kept: a CLAP release must not take a raw
+    // strike with it (forget by key would take whichever was remembered first). Only raw MIDI carries id
+    // exactly -2; anonymous CLAP strikes are id -1 and ARE dropped here, matching the pre-guard behavior
+    // (an id >= 0 guard spared them, so an anonymous note-off adopted the held key instead of releasing it).
+    void forgetSource (StrikeSource target)
+    {
+        for (int i = 0; i < held; ++i)
+            if (heldKeys[i].matches (target) && heldKeys[i].id != -2)
+            {
+                for (int j = i; j + 1 < held; ++j) heldKeys[j] = heldKeys[j + 1];
+                --held, --i;
+            }
+    }
+    // Source-scoped removal for noteOn/noteOff: same key and same dialect (raw MIDI is id -2 exactly;
+    // anonymous CLAP is -1 and counts as CLAP), oldest such entry only. Single-dialect behavior is
+    // exactly the old forget-by-key (a reused key collapses to one entry, as the fingerprint pads
+    // scenarios rely on); across dialects the sibling keeps its hold. A raw strike with no raw entry
+    // falls back to the oldest entry by key, as forget-by-key did: a CLAP strike never evicts a raw hold.
+#ifdef MYSTIK_SP16
+    void forgetExact (const StrikeSource& source)
+    {
+        const bool raw = source.id == -2;
+        for (int i = 0; i < held; ++i)
+            if (heldKeys[i].key == source.key && ((heldKeys[i].id == -2) == raw))
+            {
+                for (int j = i; j + 1 < held; ++j) heldKeys[j] = heldKeys[j + 1];
+                --held;
+                return; // one entry per key per dialect, as forget-by-key held before
+            }
+        if (raw)
+            forget (source.key); // no raw hold: the raw strike takes the key, as forget-by-key did
+    }
+    void noteOffSource (const StrikeSource& source)
+    {
+        const bool pad = isPad (source.key);
+        forgetExact (source);
+        if (owner < 0 || (source.key >= 0 && source.key != owner))
+            return;
+        const int back = (int) knob[ParamId::notes] == 0 && ! pad && ! (seqOn() && playing) ? newestKey() : -1;
+        if (back >= 0 && ! voice.asleep())
+        {
+            Hit h;
+            h.slide = true;
+            h.hold = knob[ParamId::hold] > 0.0f;
+            h.semis = (float) (back - 60);
+            voice.strike (h);
+            owner = back;
+            sounding = heldKeys[held - 1];
+            return;
+        }
+        owner = -1;
+        voice.release();
+    }
+#endif
+    bool keyHeld (int key) const
+    {
+        for (int i = 0; i < held; ++i)
+            if (heldKeys[i].key == key) return true;
+        return false;
+    }
+    int ownerKey () const { return owner; }
+    bool soundingIs (StrikeSource target) const { return sounding.matches (target); }
+    // The sounding strike's address is gone but a sibling still holds its pitch: the sibling sounds now.
+    void adoptHeld (int key)
+    {
+        for (int i = held - 1; i >= 0; --i)
+            if (heldKeys[i].key == key)
+            {
+                sounding = heldKeys[i];
+                if (! voice.asleep())
+                {
+                    Hit h;
+                    h.slide = true;
+                    h.hold = knob[ParamId::hold] > 0.0f;
+                    h.semis = (float) (key - 60);
+                    voice.strike (h);
+                }
+                return;
+            }
+    }
     void chokeNote (StrikeSource target)
     {
         if (padStep >= 0 && pendingPad.matches (target)) padStep = -1;
@@ -393,6 +482,10 @@ public:
         sounding = {};
         voice.choke();
         fx.cut();
+        // The sounding strike's owner goes with it: its key may still be held (a raw sibling), but the
+        // gate it opened is choked. Without this the owner's later note-off slides back to that key and
+        // re-strikes a drum the choke just silenced.
+        if (owner == target.key) owner = -1;
     }
     // The Turing register and the automaton's cells, as the Mode tab draws them.
     uint64_t patternBits() const { return (uint64_t) st.turing << 32 | st.cells; }

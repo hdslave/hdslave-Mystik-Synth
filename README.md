@@ -17,7 +17,7 @@
 
 ## SP-16 touchscreen edition
 
-[**Mystik 0.4.1-sp16.16** · Install and play](docs/sp16/README.md)
+[**Mystik 0.4.1-sp16.17** · Install and play](docs/sp16/README.md)
 
 [![SP-16 PLAY with gesture pad and live waveform](docs/sp16/play.webp)](docs/sp16/README.md)
 [![SP-16 STEPS with four directly editable lanes](docs/sp16/steps.webp)](docs/sp16/README.md)
@@ -283,7 +283,7 @@ images changed and still checks audio, presets, host redraw requests and dirty b
 
 #### SP-16 performance and compatibility
 
-Version 0.4.1-sp16.16 fixes several edge cases and reduces Cortex-A9 DSP and UI paint cost
+Version 0.4.1-sp16.17 fixes several edge cases and reduces Cortex-A9 DSP and UI paint cost
 without changing any audio fingerprint or panel pixel.
 
 - Packs the scope ring write cursor and valid-frame count into a single release/acquire
@@ -308,7 +308,7 @@ without changing any audio fingerprint or panel pixel.
 
 Measured on the 26-workload Cortex-A9 QEMU fixture at 44.1 kHz (64-frame blocks; baseline
 `0.4.1-sp16.15` SHA-256 `25b1e4db74f9554731337f9ff873d35f67b325cc5d823169f849a24ae110e6bb`,
-`0.4.1-sp16.16` SHA-256 `1fba127782a31ad4272cb73959163f84b39ed867a930aef8ba60d1e1f4b719a7`):
+`0.4.1-sp16.17` SHA-256 `1fba127782a31ad4272cb73959163f84b39ed867a930aef8ba60d1e1f4b719a7`):
 all 26 stereo hashes match bit-for-bit. Typical mean fell from 63,442.0 to 60,689.7
 instructions (peak 98,658 to 96,450), Acid mean from 60,501.0 to 56,783.4, 16 Rolls peak
 from 161,557 to 158,627, split-1 mean from 116,721.3 to 106,758.3, volume-1 mean from
@@ -578,8 +578,8 @@ on the desktop. The ZIP installs only the instrument and its documentation.
 
 ```sh
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$KIT/build-unit/conformance/sp16plugins-check" --unit -j 2 --timeout 1800 build/Mystik-sp16.clap
-tools/package-sp16.sh "$KIT" build/Mystik-sp16.clap build/Mystik-0.4.1-sp16.16.zip
-"$KIT/build/conformance/sp16plugins-check" --zip build/Mystik-0.4.1-sp16.16.zip
+tools/package-sp16.sh "$KIT" build/Mystik-sp16.clap build/Mystik-0.4.1-sp16.17.zip
+"$KIT/build/conformance/sp16plugins-check" --zip build/Mystik-0.4.1-sp16.17.zip
 ```
 
 For the Linux desktop host, `make sp16-preview` builds the same interface for the

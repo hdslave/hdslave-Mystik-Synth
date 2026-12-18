@@ -1203,6 +1203,31 @@ void noteEnds ()
         expect (t.tail (16) == 0, "mixed MIDI and CLAP restore the surviving pitch owner");
     }
     {
+        // A raw key struck before a CLAP note on the same pitch: releasing the CLAP note must end nothing
+        // (the raw key still holds), and the raw note-off then ends Hold. forget() by key took the raw entry
+        // first and left the dead CLAP entry held, so Hold stuck.
+        Test t;
+        t.set (P::seqOn, 0);
+        t.set (P::notes, 0);
+        t.set (P::hold, 1);
+        t.set (P::decay, 0);
+        t.set (P::ring, 0);
+        t.start ();
+        clap_event_midi rawOn{{sizeof rawOn, 0, 0, CLAP_EVENT_MIDI, 0}, 0, {0x90, 60, 127}};
+        t.run (&rawOn.header);
+        auto clap = on;
+        clap.note_id = 7;
+        t.run (&clap.header);
+        clap.header.type = CLAP_EVENT_NOTE_OFF;
+        t.run (&clap.header);
+        const float heldTail = t.tail (8);
+        clap_event_midi rawOff{{sizeof rawOff, 0, 0, CLAP_EVENT_MIDI, 0}, 0, {0x80, 60, 0}};
+        t.run (&rawOff.header);
+        t.tail (300);
+        const float after = t.tail (80);
+        expect (heldTail > .001f && after < 1e-6f, "a CLAP release over a held raw key ends nothing, the raw off ends Hold");
+    }
+    {
         Test t;
         t.start ();
         auto n = note (CLAP_EVENT_NOTE_ON, -1);

@@ -1,5 +1,7 @@
 # hdslave Mystik
 
+**Downloads** · [SP-16 0.4.2-sp16.1](https://github.com/hdslave/hdslave-Mystik-Synth/releases/download/sp16-v0.4.2-sp16.1/Mystik-0.4.2-sp16.1-SP-16.zip) · [MPC Sample 0.4.2](https://github.com/hdslave/hdslave-Mystik-Synth/releases/download/v0.4.2/hdslave-Mystik-MPC-Sample-v0.4.2.zip)
+
 **Current release 0.4.2** with SP-16 build 0.4.2-sp16.1. Yard Conga Alt, Yard Goblet Alt and Yard Udu Alt add drier alternative hand drum sounds.
 
 > **Work in progress.**

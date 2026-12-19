@@ -13,9 +13,9 @@
 
 #ifndef MYSTIK_VERSION
 #ifdef MYSTIK_SP16
-#define MYSTIK_VERSION "0.4.1-sp16.17"
+#define MYSTIK_VERSION "0.4.2-sp16.1"
 #else
-#define MYSTIK_VERSION "0.4.1"
+#define MYSTIK_VERSION "0.4.2"
 #endif
 #endif
 

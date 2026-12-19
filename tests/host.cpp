@@ -517,7 +517,7 @@ void testPresets()
     CHECK (discovery != nullptr && discovery->count (discovery) == 1);
     const char* keys[] = { "mystik", "west-bongo", "tabla-teental", "conga-tumbao", "udu-bloom", "acid-gate", "turing-acid",
                            "singing-bowl", "slit-euclid", "handpan-drift", "maqsum-night", "feedback-witch", "bouncing-ball", "gankogui-bell",
-                           "goblet-maqsum" };
+                           "goblet-maqsum", "yard-conga", "yard-goblet", "yard-udu" };
     for (const char* key : keys)
     {
         Instance a;
@@ -534,6 +534,31 @@ void testPresets()
     const int errors = presetErrors;
     CHECK (! a.loadPreset ("no-such-preset"));
     CHECK (presetErrors == errors + 1);
+}
+
+// At the same velocity the dry open strokes clear sooner than the bass.
+void testDryStrokes()
+{
+    struct Stroke { const char* key; int pad; double lowMs, highMs; };
+    for (const Stroke& hit : { Stroke { "yard-conga", 36, 75, 100 }, Stroke { "yard-goblet", 36, 48, 72 },
+                              Stroke { "yard-udu", 38, 135, 190 } })
+    {
+        Instance a;
+        CHECK (a.loadPreset (hit.key));
+        a.setup ({ { "Sequencer", 0 } });
+        CHECK (a.value ("Notes") == 1 && a.value ("Echo") == 0 && a.value ("Space") == 0);
+        const auto x = a.keys (24000, { { 0, hit.pad, 0.9, true }, { 1200, hit.pad, 0.0, false } });
+        double energy = 0.0, sum = 0.0;
+        for (float v : x) energy += v * v;
+        CHECK (energy > 1.0 && finiteAndBounded (x));
+        size_t end = 0;
+        while (end < x.size() && sum < 0.90 * energy)
+        {
+            sum += x[end] * x[end];
+            ++end;
+        }
+        CHECK (end >= 48 * hit.lowMs && end <= 48 * hit.highMs);
+    }
 }
 
 // --- The gate ------------------------------------------------------------------------------------------------------
@@ -3233,7 +3258,7 @@ void demos (const std::string& folder)
 {
     const char* keys[] = { "mystik", "west-bongo", "tabla-teental", "conga-tumbao", "udu-bloom", "acid-gate", "turing-acid",
                            "singing-bowl", "slit-euclid", "handpan-drift", "maqsum-night", "feedback-witch", "bouncing-ball", "gankogui-bell",
-                           "goblet-maqsum" };
+                           "goblet-maqsum", "yard-conga", "yard-goblet", "yard-udu" };
     for (const char* key : keys)
     {
         Instance a;
@@ -3319,6 +3344,7 @@ int main (int argc, char** argv)
     run ("parameters", testParameters);
     run ("state", testState);
     run ("presets", testPresets);
+    run ("drystrokes", testDryStrokes);
     run ("gate", testGateResponse);
     run ("vactrol", testVactrol);
     run ("timing", testTiming);

@@ -13,6 +13,9 @@ preset-feedback-witch 99f8babd935cca11
 preset-bouncing-ball 5da04943fd9a2e42
 preset-gankogui-bell cec5d1a4bde14942
 preset-goblet-maqsum 5115f45668520275
+preset-yard-conga 1e1a4cd5a01c83b5
+preset-yard-goblet 99c6500aa4c44101
+preset-yard-udu 3dff5ad59841de49
 mode-pattern-brownian c15baeac89e893f4
 mode-pattern-pingpong 4a02feb59137f401
 mode-euclid 118135484352e662

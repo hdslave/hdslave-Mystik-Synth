@@ -12,7 +12,7 @@
 #include <strings.h>
 
 #ifndef MYSTIK_VERSION
-#define MYSTIK_VERSION "0.2.6"
+#define MYSTIK_VERSION "0.2.7"
 #endif
 
 namespace mystik

@@ -155,6 +155,27 @@ constexpr PresetValue gobletMaqsum[] = {
     { rate, 3.0f }, { scale, 5.0f }, { accents, 0.5f }, { mutate, 0.2f }, { space, 0.25f },
     { pitch1 + 0, 0 }, { pitch1 + 1, 4 }, { pitch1 + 3, 4 }, { pitch1 + 4, 0 }, { pitch1 + 6, 4 }, { volume, 0.74f },
 };
+
+// Dry hand drums. The sequencer plays Tumbao, Maqsum or Bloom as before.
+// With the sequencer off, Strokes puts the open tone on 36 and the bass on 38.
+constexpr PresetValue yardConga[] = {
+    { body, 1 }, { tune, 13 }, { source, .946f }, { ring, .711f }, { position, .677f }, { snap, .978f }, { bend, .042f },
+    { human, 0 }, { drift, 0 }, { fmIndex, 0 }, { bloom, 0 }, { timbre, .248f }, { gateMode, .813f }, { strike, .418f },
+    { decay, .115f }, { echo, 0 }, { space, 0 }, { notes, 1 }, { seqMode, 5 }, { rhythm, 6 }, { rate, 3 },
+    { swing, .56f }, { accents, .3f }, { scale, 2 }, { pitch1 + 2, 0 }, { pitch1 + 6, 0 }, { pitch1 + 7, 2 },
+};
+constexpr PresetValue yardGoblet[] = {
+    { body, 8 }, { tune, 19.26f }, { source, .821f }, { ring, .535f }, { position, .685f }, { snap, .834f }, { bend, .07f },
+    { human, 0 }, { drift, 0 }, { fmIndex, 0 }, { bloom, 0 }, { timbre, .252f }, { gateMode, .029f }, { strike, .83f },
+    { decay, .16f }, { echo, 0 }, { space, 0 }, { notes, 1 }, { seqMode, 5 }, { rhythm, 7 }, { rate, 3 }, { scale, 5 },
+    { accents, .5f }, { mutate, .2f }, { pitch1 + 0, 0 }, { pitch1 + 1, 4 }, { pitch1 + 3, 4 }, { pitch1 + 4, 0 }, { pitch1 + 6, 4 },
+};
+constexpr PresetValue yardUdu[] = {
+    { body, 3 }, { tune, .91f }, { source, .957f }, { ring, .589f }, { position, .548f }, { snap, .987f }, { bend, .411f },
+    { human, 0 }, { drift, 0 }, { fmIndex, 0 }, { bloom, 0 }, { timbre, .244f }, { gateMode, .742f }, { strike, .561f },
+    { decay, .513f }, { memory, .6f }, { echo, 0 }, { space, 0 }, { notes, 1 }, { seqMode, 0 }, { direction, 3 },
+    { density, .55f }, { scale, 9 },
+};
 } // namespace presetValues
 
 #define MYSTIK_PRESET(name, key, list) Preset { name, key, presetValues::list, (uint32_t) (sizeof (presetValues::list) / sizeof (presetValues::list[0])) }
@@ -174,6 +195,9 @@ inline constexpr Preset presetTable[] = {
     MYSTIK_PRESET ("Bouncing Ball", "bouncing-ball", bouncingBall),
     MYSTIK_PRESET ("Gankogui Bell", "gankogui-bell", gankoguiBell),
     MYSTIK_PRESET ("Goblet Maqsum", "goblet-maqsum", gobletMaqsum),
+    MYSTIK_PRESET ("Yard Conga Alt", "yard-conga", yardConga),
+    MYSTIK_PRESET ("Yard Goblet Alt", "yard-goblet", yardGoblet),
+    MYSTIK_PRESET ("Yard Udu Alt", "yard-udu", yardUdu),
 };
 #undef MYSTIK_PRESET
 constexpr uint32_t presetCount = sizeof (presetTable) / sizeof (presetTable[0]);

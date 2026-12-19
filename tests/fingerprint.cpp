@@ -230,7 +230,7 @@ std::vector<Scenario> scenarios()
     std::vector<Scenario> list;
     for (const char* key : { "mystik", "west-bongo", "tabla-teental", "conga-tumbao", "udu-bloom", "acid-gate", "turing-acid", "singing-bowl",
                              "slit-euclid", "handpan-drift", "maqsum-night", "feedback-witch", "bouncing-ball", "gankogui-bell",
-                             "goblet-maqsum" })
+                             "goblet-maqsum", "yard-conga", "yard-goblet", "yard-udu" })
     {
         Scenario s;
         s.name = std::string ("preset-") + key;

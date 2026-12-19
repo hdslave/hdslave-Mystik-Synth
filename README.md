@@ -1,5 +1,7 @@
 # hdslave Mystik
 
+**Current release 0.4.2** with SP-16 build 0.4.2-sp16.1. Yard Conga Alt, Yard Goblet Alt and Yard Udu Alt add drier alternative hand drum sounds.
+
 > **Work in progress.**
 
 **A west-coast physical hand drum, Buchla-style vactrol low-pass gate, and 6-mode sequencer as a CLAP plug-in for the Akai MPC Sample and SP-16.**
@@ -22,7 +24,7 @@
 [![SP-16 PLAY with gesture pad and live waveform](docs/sp16/play.webp)](docs/sp16/README.md)
 [![SP-16 STEPS with four directly editable lanes](docs/sp16/steps.webp)](docs/sp16/README.md)
 
-The SP-16 build shares the sound engine, 15 presets and parameter ids with the MPC edition.
+The SP-16 build shares the sound engine, 18 presets and parameter ids with the MPC edition.
 It has seven 780 × 285 touch pages, playable steps, graph controls for two parameters at once,
 and 28 six-encoder banks. The images show the plug-in canvas. The host supplies its own header
 and encoder strip. Physical SP-16 performance is unverified.
@@ -236,6 +238,16 @@ Maqsum Night, Feedback Witch, Bouncing Ball, Gankogui Bell (the standard bell pa
 the 0.2 engine with their values exactly as they were and Human at 0 (0.1 had no variation from hit to hit). And
 Goblet Maqsum (0.2): the maqsum on the Goblet body, the doumbek's own.
 
+### Alternate hand drums
+
+Choose an Alt preset for the drier sound. Return to **Conga Tumbao**, **Goblet Maqsum** or **Udu Bloom** for the original voicing.
+
+**Yard Conga Alt**, **Yard Goblet Alt** and **Yard Udu Alt** are dry versions of the Tumbao, Goblet Maqsum and Udu Bloom
+patterns. Switch Sequencer off to play individual strokes. Try the open conga and doumbek on key 36, then
+the rising udu bass on key 38. All three use the membrane with less oscillator, no echo and no tank.
+Tune, Ring, Bend and the gate follow the pitches and decay times measured in acoustic one-shots.
+The patches synthesize every hit and need no sample files.
+
 ## Sources, and what is inferred
 
 - The gate: Julian Parker and Stefano D'Angelo, "A Digital Model of the Buchla Lowpass-Gate", DAFx-13 (Maynooth,
@@ -263,9 +275,9 @@ Goblet Maqsum (0.2): the maqsum on the Goblet body, the doumbek's own.
 Use the [sp16plugins](https://github.com/hdslave/sp16plugins) unit toolchain with GCC 11,
 its sysroot and QEMU. From the repository root inside the toolchain container, run
 `make -j2 sp16-test` to build and exercise `build/Mystik-sp16.clap`. The tests render the
-touchscreen pages and a stereo WAV in `build/sp16/`. The 52 ARM fingerprints in
+touchscreen pages and a stereo WAV in `build/sp16/`. The first 15 preset hashes and the remaining 37 non-preset hashes in
 `tests/fingerprint-sp16.txt` come from the original 0.4.1 source compiled for the same
-Cortex-A9 target. The existing MPC hashes are specific to the A55 toolchain.
+Cortex-A9 target. Three additional hashes cover the Yard presets. The existing MPC hashes are specific to the A55 toolchain.
 
 Run `make sp16-parity BASELINE=/path/to/previous.clap` to compare the previous unit binary
 with the new one. It exchanges saved states in both directions, plays changing parameters
@@ -631,7 +643,7 @@ Built and tested in Melodee's build image (Debian bookworm, g++ 12) in the Colim
   nothing but reporting its release; an inactive flush with no output queue asking for no flush; a page value refused
   asking to be run again), the echo's loop shedding DC,
   extreme settings at 44.1, 48 and 96 kHz, and the page (its pictures in `build/`).
-- `tests/fingerprint.cpp`: a hash of every output sample over 52 scenarios (each preset, each mode, keys, MIDI, rates,
+- `tests/fingerprint.cpp`: a hash of every output sample over 55 scenarios (each preset, each mode, keys, MIDI, rates,
   the transport, random settings, the step pads stopped and playing, the banks, block sizes). 0.4.0 moved 9 and added
   five (`banks-stopped`, `banks-playing`, `banks-pitch`, `banks-strokes`, `banks-steps`). The 9 are exactly the
   scenarios that play step pads or Notes: Steps with keys outside 36-51: `pads-stopped`, `pads-playing`, `blocks-*`

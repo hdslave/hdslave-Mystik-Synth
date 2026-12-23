@@ -13,6 +13,7 @@
 #pragma once
 
 #include "engine.h"
+#include "mpc_host.h"
 #include "params.h"
 #include "ui/page.h"
 #include "ui/rave_art.h"
@@ -47,6 +48,23 @@ public:
     }
 
     bool animating() const { return animated; }
+    // The page has a step in hand, for MUTE and ERASE.
+    bool takesStepKeys() const { return page == seq; }
+
+    // The pads' lights with the sequencer on, when every pad is a step: as the SEQ page colours them, the step that
+    // plays brightest, a rest and a step past the pattern's end barely lit (they still play when struck).
+    void padLights (uint32_t (&colours)[16]) const
+    {
+        // The values themselves: the page keeps its own copy only while it is painted.
+        const bool all = (int) live (ParamId::seqMode) == SeqMode::rhythm;
+        const int len = (int) live (ParamId::length), playing = tel.running.load (std::memory_order_relaxed) ? tel.place.load (std::memory_order_relaxed) : -1;
+        for (int i = 0; i < steps; ++i)
+        {
+            const int trig = (int) live (ParamId::trig1 + (uint32_t) i);
+            const uint32_t hue = trig == Trig::accent || trig == Trig::accentSlide ? 0xff1060 : trig == Trig::slide ? 0x00b0ff : 0x9040ff;
+            colours[i] = i == playing ? 0xb0ff00 : PadLights::dim (hue, trig == Trig::rest || ! (i < len || all) ? 6 : 45);
+        }
+    }
 
     bool input (hdui::Key key, int amount, bool shift, hdui::Edits& out)
     {
@@ -83,6 +101,19 @@ public:
             {
                 if (shift) out.press (auditionId + (uint32_t) cursor);
                 else out.set (ParamId::trig1 + (uint32_t) cursor, (float) (((int) live (ParamId::trig1 + (uint32_t) cursor) + 1) % 5));
+                return true;
+            }
+            if (key == Key::mute) // rests, or plays again as a plain hit
+            {
+                const uint32_t id = ParamId::trig1 + (uint32_t) cursor;
+                out.set (id, (float) ((int) live (id) == Trig::rest ? Trig::hit : Trig::rest));
+                return true;
+            }
+            if (key == Key::erase) // an empty step: a rest on the root, Open, every time
+            {
+                const uint32_t i = (uint32_t) cursor;
+                out.set (ParamId::trig1 + i, (float) Trig::rest), out.set (ParamId::pitch1 + i, 0.0f);
+                out.set (ParamId::stroke1 + i, 0.0f), out.set (ParamId::chance1 + i, 1.0f);
                 return true;
             }
             return false;

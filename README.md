@@ -62,7 +62,7 @@ Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melo
 - **Cost**: about 91,000 instructions a 128-frame block playing (1.9 % of one of the MPC's cores), 2,000 stopped;
   a page frame about 380,000 instructions in the PLAY benchmark, redrawing only what moved.
 
-Version 0.4.1. Not yet run on the MPC itself: tested in Melodee's own CLAP host and screen tool (see Testing); the
+Version 0.4.3. Not yet run on the MPC itself: tested in Melodee's own CLAP host and screen tool (see Testing); the
 pads' drum map and banks (0.4) have not been tried on the device either.
 
 ## Donate
@@ -79,6 +79,9 @@ Copy `Mystik.clap` (built as below, or from the card's staging) to the card as
 `Melodee/Plugins/hdslave/hdslave Mystik.clap`, with this README and `LICENSE-OFL-departure-mono.txt`.
 Load it on a plug-in track. The custom screen uses `melodee.screen/1` on Melodee 0.7 and hdslaveOS based on it. Open Edit on the plug-in track or select PANEL on Stage.
 
+Copy `assets/picker.png` beside it as `hdslave Mystik.png`: hdslaveOS 1.1 shows it in the Plug-ins picker. Other hosts
+ignore it.
+
 ## Playing it
 
 Minus and Plus turn the pages; Shift shows what the controls do on the page in view.
@@ -92,6 +95,11 @@ Minus and Plus turn the pages; Shift shows what the controls do on the page in v
 | GATE | the gate's response now (20 Hz to 20 kHz) and the light's last 1.4 s | as SKIN | | |
 | FX | the chain, the echo's taps | as SKIN | | |
 | MODE | the mode at work: the Euclid ring, the Turing register, the automaton's last 16 generations, the bounces, the timeline's strokes | as SKIN (rows a mode does not use are dimmed) | | |
+
+**The step keys and lights (0.4.3).** On SEQ the MPC's **MUTE** key turns the picked step between Rest and Hit, and
+**ERASE** clears it (Rest, pitch 0, Open, chance 100 %). With the Sequencer on, the pads show the sequence: a hit
+violet, an accent pink, a slide blue, a rest almost dark, the step playing lime. With it off they keep the host's own
+lights. Both need a host with the screen SDK's `keys()` and `pads()` (hdslaveOS, Melodee 1.1). Not yet run on the MPC.
 
 Pads and keys. Mystik names its pads for hdslaveOS (a drum map in the plug-in), so a plug-in track plays them as
 Drums: **pads A01-A16 are keys 36-51 whatever the track's octave, key or scale**, the Keys page names them Step 1 to
@@ -672,4 +680,4 @@ every 8 inner samples and only when they moved, and a silent drum and silent eff
 ## Licence
 
 The page's font is Departure Mono (SIL Open Font License, `licenses/OFL-departure-mono.txt`);
-the CLAP headers are MIT (`third_party/clap/LICENSE`); `src/melodee_screen.h` is MIT.
+the CLAP headers are MIT (`third_party/clap/LICENSE`); `src/melodee_screen.h` and `src/sample_screen.h` are MIT.

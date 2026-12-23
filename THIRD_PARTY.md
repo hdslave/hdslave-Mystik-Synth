@@ -2,8 +2,8 @@
 
 - **CLAP headers** (`third_party/clap/`): the CLAP plug-in API, MIT. Licence text in
   `third_party/clap/LICENSE`.
-- **`src/melodee_screen.h`**: Melodee's plug-in screen extension header, MIT (its SPDX header
-  says so, so any plug-in may copy it).
+- **`src/melodee_screen.h`**, **`src/sample_screen.h`**: Melodee's plug-in screen extension headers, MIT (their
+  SPDX headers say so, so any plug-in may copy them).
 - **Departure Mono glyphs** (`src/ui/font.h`): the page's font, SIL Open Font License.
   Licence text in `licenses/OFL-departure-mono.txt`.
 

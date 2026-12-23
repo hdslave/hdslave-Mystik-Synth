@@ -128,6 +128,9 @@ struct Plugin
     // the value then (tellReports). Only the audio side touches it (the main thread in a flush while inactive).
     RowBits reports;
     std::atomic<int> audition { -1 };
+    PadLights lights;
+    PageKeys keys;
+    int litPlace = -1; // the step the lights show playing [audio thread]
 #endif
     int reportRefusals = 0; // consecutive refused-report calls; bounds askToReport (see there)
     std::atomic<uint64_t> pressedAt { 0 };
@@ -163,6 +166,18 @@ void requestPaint (const Plugin& p, uint32_t flags = 0)
         p.hostScreen->redraw (p.host, flags);
 #endif
 }
+
+#ifndef MYSTIK_SP16
+// [main thread] With the sequencer on every pad is a step: it lights as one. Off, the pads are keys: the host's lights.
+void lightPads (Plugin& p)
+{
+    if (! p.lights.table) return;
+    if (p.values[paramIndex (ParamId::seqOn)].load (std::memory_order_relaxed) < 0.5f) { p.lights.leave (p.host); return; }
+    uint32_t colours[16];
+    p.screen.padLights (colours);
+    p.lights.show (p.host, colours);
+}
+#endif
 
 TextContext contextOf (const Plugin& p)
 {
@@ -630,6 +645,9 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
     tellReports (p, out, 0, false);
     if (changed)
         requestPaint (p);
+#ifndef MYSTIK_SP16
+    if (changed) p.lights.ask (p.host);
+#endif
 }
 
 const clap_plugin_params paramsExtension { paramsCount, paramsInfo, paramsValue, paramsToText, paramsFromText, paramsFlush };
@@ -694,6 +712,7 @@ void setAll (Plugin& p, const float* values)
     for (uint32_t i = 0; i < paramCount; ++i)
         p.values[i].store (values[i], std::memory_order_relaxed);
     p.settleWanted.store (true, std::memory_order_release);
+    lightPads (p);
 #endif
     p.mainChanged.store (true, std::memory_order_release);
     if (! p.active)
@@ -845,7 +864,10 @@ bool pluginInit (const clap_plugin* plugin)
     p.engine.watch (nullptr);
 #else
     (void) padsJson();
-    p.hostScreen = static_cast<const melodee_screen_host_t*> (p.host->get_extension (p.host, MELODEE_SCREEN_CLAP_HOST));
+    p.hostScreen = static_cast<const melodee_screen_host_t*> (screenHostOf (p.host));
+    p.lights.find (p.host);
+    p.keys.find (p.host);
+    lightPads (p);
     if (p.hostScreen == nullptr) // no page will ever read the engine's report of itself: don't keep it
         p.engine.watch (nullptr);
 #endif
@@ -912,6 +934,11 @@ void pluginReset (const clap_plugin* plugin)
     requestPaint (p);
 #else
     p.engine.reset();
+    // No step plays now, whether or not a block follows.
+    p.telemetry.running.store (false, std::memory_order_relaxed);
+    p.telemetry.place.store (-1, std::memory_order_relaxed);
+    p.litPlace = -1;
+    p.lights.ask (p.host);
 #endif
 }
 
@@ -1215,6 +1242,8 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     const uint64_t bits = p.engine.patternBits();
     if (p.valuesMoved || strikes != p.shownStrikes || place != p.shownPlace || bits != p.shownBits)
 #else
+    const int lit = p.telemetry.running.load (std::memory_order_relaxed) ? place : -1; // the engine keeps its place through a Stop
+    if (p.valuesMoved || lit != p.litPlace) p.litPlace = lit, p.lights.ask (p.host);
     if (p.valuesMoved || strikes != p.shownStrikes || place != p.shownPlace)
 #endif
     {
@@ -1249,6 +1278,12 @@ hdui::Host hostOf (const melodee_screen_frame_t* f)
     return h;
 }
 
+// MUTE and ERASE are the page's while a step is in hand.
+void offerKeys (Plugin& p)
+{
+    p.keys.offer (p.host, p.screen.takesStepKeys() ? (uint32_t) (SAMPLE_SCREEN_KEY_MUTE | SAMPLE_SCREEN_KEY_ERASE) : 0u);
+}
+
 bool screenDraw (const void* plugin, const melodee_screen_frame_t* f)
 {
     if (plugin == nullptr || f == nullptr || f->pixels == nullptr
@@ -1259,6 +1294,7 @@ bool screenDraw (const void* plugin, const melodee_screen_frame_t* f)
     auto& p = of (static_cast<const clap_plugin*> (plugin));
     const hdui::Host h = hostOf (f);
     const bool drew = p.screen.paint (h, f->pixels, (int) f->stride, f->redraw_all != 0);
+    offerKeys (p);
     // The next frame, even while the host keeps the instrument asleep.
     if (p.screen.animating())
         requestPaint (p);
@@ -1267,11 +1303,12 @@ bool screenDraw (const void* plugin, const melodee_screen_frame_t* f)
 
 bool screenInput (const void* plugin, const melodee_screen_input_t* e)
 {
-    if (plugin == nullptr || e == nullptr || e->kind > MELODEE_SCREEN_STEP)
+    if (plugin == nullptr || e == nullptr || e->kind > SAMPLE_SCREEN_ERASE)
         return false;
     auto& p = of (static_cast<const clap_plugin*> (plugin));
     hdui::Edits edits;
     const bool used = p.screen.input ((hdui::Key) e->kind, e->value, e->shift != 0, edits);
+    offerKeys (p);
     bool changed = false, pressed = false;
     for (int i = 0; i < edits.count; ++i)
     {
@@ -1299,6 +1336,8 @@ bool screenInput (const void* plugin, const melodee_screen_input_t* e)
     }
     // The host's own copy of the values: read again now (a host may not run a sleeping instrument soon enough to hear
     // them from process). The output events still follow, for hosts that record them.
+    if (changed)
+        lightPads (p);
     if (changed && p.hostParams != nullptr)
     {
         if (p.hostParams->rescan != nullptr)
@@ -1335,7 +1374,8 @@ const void* pluginExtension (const clap_plugin*, const char* id)
     if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0)
         return &remotes;
 #else
-    if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0) return &screenExtension;
+    // The Sample Plugin SDK's ID for the same table, for a host that knows only that one.
+    if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0 || std::strcmp (id, SAMPLE_SCREEN_CLAP) == 0) return &screenExtension;
 #endif
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &stateExtension;
@@ -1351,6 +1391,9 @@ void pluginMainThread (const clap_plugin* plugin)
     auto& p = of (plugin);
     if (p.textStale.exchange (false, std::memory_order_acquire) && p.hostParams != nullptr && p.hostParams->rescan != nullptr)
         p.hostParams->rescan (p.host, CLAP_PARAM_RESCAN_TEXT);
+#ifndef MYSTIK_SP16
+    if (p.lights.take()) lightPads (p);
+#endif
 }
 
 // Factory -----------------------------------------------------------------------------------------------------

@@ -7,6 +7,7 @@
 #include "wav.h"
 #include "png.h"
 #include "../src/melodee_screen.h"
+#include "../src/sample_screen.h"
 #include "../src/voice.h" // the gate's analog response (gateResponse, gateDb), to hold the sound to it
 #include "../src/fx.h"    // the echo's reset, held to its set time in testEchoReset
 
@@ -39,6 +40,9 @@ const clap_plugin_entry* entry = nullptr;
 const clap_plugin_factory* factory = nullptr;
 
 int rescans = 0, textRescans = 0, callbacks = 0, flushes = 0, paints = 0, processRequests = 0, presetsLoaded = 0, presetErrors = 0;
+int padCalls = 0, mpcHost = 0; // 2: a host with pad lights and MUTE / ERASE, 1: an older one with the keys alone
+bool padsLit = false;          // the plug-in's lights are on
+uint32_t padColours[16] {}, pageKeys = 0;
 const void* hostExtension (const clap_host*, const char* id)
 {
     static const clap_host_log log { [] (const clap_host*, clap_log_severity s, const char* m) { std::printf ("  [plug-in log %d] %s\n", (int) s, m); } };
@@ -53,6 +57,11 @@ const void* hostExtension (const clap_host*, const char* id)
         [] (const clap_host*, uint32_t, const char*, const char*) { ++presetsLoaded; },
     };
     if (std::strcmp (id, MELODEE_SCREEN_CLAP_HOST) == 0) return &screen;
+    static const sample_screen_host_2_t mpc { [] (const void*, uint32_t) {}, [] (const void*, uint32_t k) { pageKeys = k; },
+        [] (const void*, const uint32_t c[16]) { ++padCalls; padsLit = c != nullptr; if (c) std::copy_n (c, 16, padColours); } };
+    static const sample_screen_host_t before { [] (const void*, uint32_t) {}, [] (const void*, uint32_t k) { pageKeys = k; } };
+    if (mpcHost == 2 && std::strcmp (id, SAMPLE_SCREEN_CLAP_HOST_2) == 0) return &mpc;
+    if (mpcHost == 1 && std::strcmp (id, "melodee.screen-host/2") == 0) return &before;
     if (std::strcmp (id, CLAP_EXT_LOG) == 0) return &log;
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &params;
     if (std::strcmp (id, CLAP_EXT_PRESET_LOAD) == 0) return &presetLoad;
@@ -3073,6 +3082,80 @@ void testExtremes()
 }
 
 // --- The page ------------------------------------------------------------------------------------------------------
+// The pads' lights as the steps they are, and MUTE and ERASE on the step in hand.
+void testPadLights()
+{
+    padCalls = 0;
+    { Instance without; CHECK (padCalls == 0); }
+    mpcHost = 2;
+    {
+        Instance a;
+        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+        CHECK (screen != nullptr && screen == a.plugin->get_extension (a.plugin, SAMPLE_SCREEN_CLAP));
+        std::vector<uint32_t> pixels (MELODEE_SCREEN_WIDTH * MELODEE_SCREEN_PAGE_HEIGHT, 0);
+        melodee_screen_frame_t frame {};
+        frame.pixels = pixels.data();
+        frame.width = frame.stride = MELODEE_SCREEN_WIDTH, frame.height = MELODEE_SCREEN_PAGE_HEIGHT, frame.redraw_all = 1;
+        const auto in = [&] (uint32_t kind, int value) { melodee_screen_input_t e { kind, value, 0 }; return screen->input (a.plugin, &e); };
+        const auto turn = [&] { a.plugin->on_main_thread (a.plugin); };
+        const auto bright = [] (int k) { return std::max ({ padColours[k] >> 16, padColours[k] >> 8 & 255, padColours[k] & 255 }); };
+        const auto play = [&] (uint32_t frames, bool playing, double beats) {
+            std::vector<float> l, r;
+            a.render (frames, 128, l, r, [&] (uint64_t at) { return playing ? playingFrom (beats, 120.0, 48000.0, at) : stopped(); });
+        };
+        a.setup ({ { "Sequencer", 0.0 } });
+        turn();
+        CHECK (! padsLit); // the pads are keys: the host's lights
+        a.setup ({ { "Sequencer", 1.0 }, { "Seq Mode", 0.0 }, { "Rate", a.valueOf ("Rate", "1/16") }, { "Length", 8.0 }, { "Swing", a.value ("Swing") },
+                   { "Trig 1", 1.0 }, { "Trig 2", 0.0 }, { "Trig 3", 2.0 }, { "Trig 4", 3.0 }, { "Trig 9", 1.0 } });
+        const int before = padCalls;
+        turn();
+        CHECK (padCalls == before + 1 && padsLit);
+        CHECK (bright (0) > 100 && bright (1) < 20 && bright (8) < 20); // a hit, a rest, a step past the end
+        CHECK (padColours[0] != padColours[2] && padColours[2] != padColours[3] && padColours[0] != padColours[3]);
+        turn();
+        CHECK (padCalls == before + 1); // nothing moved
+        play (1024, true, 0.5); // step 3 plays
+        turn();
+        CHECK (padColours[2] == 0xb0ff00 && padColours[0] != 0xb0ff00);
+        play (1024, false, 0.0);
+        turn();
+        CHECK (padColours[2] != 0xb0ff00);
+        play (1024, true, 0.5);
+        turn();
+        CHECK (padColours[2] == 0xb0ff00);
+        a.plugin->reset (a.plugin); // and no block after it
+        turn();
+        CHECK (padColours[2] != 0xb0ff00);
+
+        // The keys are offered on SEQ alone.
+        CHECK (pageKeys == 0);
+        CHECK (in (SAMPLE_SCREEN_STEP, 1) && pageKeys == (SAMPLE_SCREEN_KEY_MUTE | SAMPLE_SCREEN_KEY_ERASE));
+        CHECK (in (SAMPLE_SCREEN_WHEEL, 2)); // step 3
+        a.setup ({ { "Pitch 3", 5.0 }, { "Stroke 3", 2.0 }, { "Chance 3", 0.5 } });
+        CHECK (in (SAMPLE_SCREEN_MUTE, 0) && a.value ("Trig 3") == 0.0 && a.value ("Pitch 3") == 5.0);
+        CHECK (bright (2) < 20); // the pad follows at once
+        CHECK (in (SAMPLE_SCREEN_MUTE, 0) && a.value ("Trig 3") == 1.0);
+        CHECK (in (SAMPLE_SCREEN_ERASE, 0));
+        CHECK (a.value ("Trig 3") == 0.0 && a.value ("Pitch 3") == 0.0 && a.value ("Stroke 3") == 0.0 && a.value ("Chance 3") == 1.0);
+        CHECK (a.value ("Trig 1") == 1.0);
+        CHECK (in (SAMPLE_SCREEN_STEP, 1) && pageKeys == 0);
+        CHECK (! in (SAMPLE_SCREEN_ERASE, 0) && ! in (SAMPLE_SCREEN_MUTE, 0)); // a list page: not taken
+        CHECK (screen->draw (a.plugin, reinterpret_cast<const melodee_screen_frame_t*> (&frame)));
+    }
+    mpcHost = 1; // hdslaveOS 0.11: the keys, no lights
+    {
+        const int before = padCalls;
+        Instance a;
+        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+        melodee_screen_input_t next { MELODEE_SCREEN_STEP, 1, 0 };
+        CHECK (screen->input (a.plugin, &next) && pageKeys == (SAMPLE_SCREEN_KEY_MUTE | SAMPLE_SCREEN_KEY_ERASE));
+        a.plugin->on_main_thread (a.plugin);
+        CHECK (padCalls == before);
+    }
+    mpcHost = 0, pageKeys = 0;
+}
+
 void testScreen (const std::string& folder)
 {
     Instance a;
@@ -3376,6 +3459,7 @@ int main (int argc, char** argv)
     run ("settle", testSettle);
     run ("press", testPress);
     run ("extremes", testExtremes);
+    run ("padlights", testPadLights);
     run ("screen", [&] { testScreen (argv[2]); });
     run ("demos", [&] { demos (argv[2]); });
     entry->deinit();

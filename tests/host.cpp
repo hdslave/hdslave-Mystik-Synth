@@ -3576,14 +3576,15 @@ void testEchoGaps()
 }
 
 // With Volume or Echo down there is no repeat to be heard, so hdslaveOS puts the drum to sleep while they are still going
-// round. Its steady_time counts the frames it did not run: what stood still meanwhile (the echo, the tank, the drum's own
-// ring) is gone when it wakes, not late. A host that tells no time (-1), or leaves none out, changes nothing.
+// round. Its steady_time counts the frames it did not run: what stood still meanwhile (the echo, the tank, Crush's sample,
+// the drum's own ring and bend, a roll's hits) is gone when it wakes, not late, and Memory forgets over it. A host that
+// tells no time (-1), or leaves none out, changes nothing.
 void testSlept()
 {
     constexpr double rate = 44100.0;
     constexpr uint32_t block = 128;
     using Values = std::vector<std::pair<std::string, double>>;
-    struct Cue { double at; int key; Values values; }; // a key struck (0: none), values set
+    struct Cue { double at; int key; Values values; double held = 0.02; }; // a key struck (0: none), values set
     // Stopped. The host runs nothing between `sleeps` and `wakes` (0: it always runs), and counts that time.
     auto play = [&] (const Values& values, const std::vector<Cue>& cues, double sleeps, double wakes, double seconds, double* right = nullptr) {
         Instance a (rate);
@@ -3608,7 +3609,7 @@ void testSlept()
                         for (const auto& [name, v] : cue.values) a.set (e, name, v);
                         if (cue.key > 0) e.note (0, CLAP_EVENT_NOTE_ON, (int16_t) cue.key, 1.0);
                     }
-                    if (cue.key > 0 && cue.at + 0.02 >= t && cue.at + 0.02 < end) e.note (0, CLAP_EVENT_NOTE_OFF, (int16_t) cue.key, 0.0);
+                    if (cue.key > 0 && cue.at + cue.held >= t && cue.at + cue.held < end) e.note (0, CLAP_EVENT_NOTE_OFF, (int16_t) cue.key, 0.0);
                 }
             });
             heard.insert (heard.end(), l.begin(), l.end());
@@ -3618,15 +3619,18 @@ void testSlept()
     };
     const auto at = [] (double seconds) { return (size_t) (seconds * rate); };
     // Struck at 0.1 s with a repeat every 2 s; asleep from 0.9 to 5 s, when the value comes back (or the next key is struck).
-    struct Scene { const char* name; Values values; std::vector<Cue> cues; double from, to; };
+    struct Scene { const char* name; Values values; std::vector<Cue> cues; double from, to, sleeps = 0.9; };
     for (const Scene& s : std::vector<Scene> {
              { "Volume up", { { "Volume", 0.0 } }, { { 0.1, 36, {} }, { 5.0, 0, { { "Volume", 0.7 } } } }, 5.0, 12.0 },
              { "Echo up", {}, { { 0.1, 36, {} }, { 0.3, 0, { { "Echo", 0.0 } } }, { 5.0, 0, { { "Echo", 1.0 } } } }, 5.0, 12.0 },
              { "Volume up and a note", { { "Volume", 0.0 } }, { { 0.1, 36, {} }, { 5.0, 38, { { "Volume", 0.7 } } } }, 5.5, 6.95 },
              { "Volume up, Space", { { "Volume", 0.0 }, { "Echo", 0.0 }, { "Space", 1.0 }, { "Space Decay", 1.0 } }, { { 0.1, 36, {} }, { 5.0, 0, { { "Volume", 0.7 } } } }, 5.0, 12.0 },
-             { "Volume up, the drum's ring", { { "Volume", 0.0 }, { "Echo", 0.0 }, { "Ring", 0.6 }, { "Decay", 0.6 }, { "Source", 1.0 } }, { { 0.1, 36, {} }, { 5.0, 0, { { "Volume", 0.7 } } } }, 5.0, 12.0 } })
+             { "Volume up, the drum's ring", { { "Volume", 0.0 }, { "Echo", 0.0 }, { "Ring", 0.6 }, { "Decay", 0.6 }, { "Source", 1.0 } }, { { 0.1, 36, {} }, { 5.0, 0, { { "Volume", 0.7 } } } }, 5.0, 12.0 },
+             { "Volume up, its key still held", { { "Volume", 0.0 }, { "Echo", 0.0 }, { "Ring", 1.0 }, { "Decay", 1.0 } }, { { 0.1, 36, {}, 20.0 }, { 5.0, 0, { { "Volume", 0.7 } } } }, 4.99, 12.0 },
+             { "Volume up, Crush", { { "Volume", 0.0 }, { "Echo", 0.0 }, { "Crush", 1.0 }, { "Ring", 1.0 }, { "Decay", 1.0 } }, { { 0.1, 36, {} }, { 5.0, 0, { { "Volume", 0.7 } } } }, 4.99, 12.0 },
+             { "left out within a roll", { { "Echo", 0.0 }, { "Notes", 1 } }, { { 0.1, 42, {} }, { 5.0, 0, {} } }, 5.0, 12.0, 0.15 } })
     {
-        const auto slept = play (s.values, s.cues, 0.9, 5.0, 12.0);
+        const auto slept = play (s.values, s.cues, s.sleeps, 5.0, 12.0);
         const double late = peakOf (slept, at (s.from), at (s.to));
         CHECK (late < 1e-5);
         if (late >= 1e-5) std::printf ("  %s: %g heard late\n", s.name, late);
@@ -3637,6 +3641,38 @@ void testSlept()
     const std::vector<Cue> up { { 5.0, 0, { { "Volume", 0.7 } } } };
     const double awake = rmsOf (play (drone, up, 0.0, 0.0, 8.0), at (5.5), at (8.0)), after = rmsOf (play (drone, up, 0.9, 5.0, 8.0), at (5.5), at (8.0));
     CHECK (awake > 1e-3 && std::fabs (20.0 * std::log10 (after / awake)) < 0.5);
+    // Left out while a strike bends the drone: it comes back at its own pitch, not at the bend's.
+    const Values bent { { "Echo", 0.0 }, { "Open", 0.7 }, { "Source", 0.0 }, { "Bend", 1.0 }, { "Ring", 1.0 }, { "FM Index", 0.0 }, { "Timbre", 0.0 }, { "Drift", 0.0 }, { "Human", 0.0 } };
+    const auto cycles = [&] (const std::vector<float>& x, double from, double to) {
+        int n = 0;
+        for (size_t i = at (from) + 1; i < at (to); ++i) n += x[i - 1] < 0.0f && x[i] >= 0.0f;
+        return n;
+    };
+    const auto bending = play (bent, { { 0.1, 60, {} } }, 0.15, 5.0, 8.0);
+    CHECK (cycles (bending, 0.1, 0.15) > 0 && std::abs (cycles (bending, 5.02, 5.12) - cycles (bending, 7.0, 7.1)) <= 1);
+    // Memory: a long bright note before the sleep, forgotten over it as if the drum had been run all along.
+    const Values memory { { "Echo", 0.0 }, { "Memory", 1.0 }, { "Hold", 1.0 }, { "Source", 0.0 }, { "Decay", 0.5 } };
+    const std::vector<Cue> twice { { 0.1, 36, {}, 2.9 }, { 5.0, 36, {} } };
+    const double rung = rmsOf (play (memory, twice, 0.0, 0.0, 8.0), at (5.5), at (6.5)), rests = rmsOf (play (memory, twice, 3.3, 5.0, 8.0), at (5.5), at (6.5));
+    CHECK (rung > 1e-3 && std::fabs (20.0 * std::log10 (rests / rung)) < 0.5);
+    if (std::fabs (20.0 * std::log10 (rests / rung)) >= 0.5) std::printf ("  Memory over a sleep: %.2f dB from a drum always run\n", 20.0 * std::log10 (rests / rung));
+    // The song plays on while the host leaves the track out from a rest for four steps to a hit, each 1,280 frames in: that
+    // hit's time is past, and the place is no loop's wrap told late, whose step would be played now.
+    {
+        Instance a (48000.0);
+        a.setup ({ { "Echo", 0.0 }, { "Space", 0.0 }, { "Swing", 0.5 }, { "Ring", 0.0 }, { "Decay", 0.0 } });
+        for (int step = 1; step <= 16; ++step) a.setup ({ { "Trig " + std::to_string (step), step == 7 ? 1 : 0 } });
+        a.setup ({ { "Stroke 7", 0.0 }, { "Chance 7", 1.0 } });
+        std::vector<float> l, r;
+        const auto from = [&] (int64_t first, uint32_t frames) {
+            a.steady = first;
+            a.render (frames, 128, l, r, [&] (uint64_t f) { return playingFrom ((double) first / 24000.0, 120.0, 48000.0, f); });
+            return peakOf (l);
+        };
+        CHECK (from (0, 6000 * 2 + 1280) < 1e-5);
+        CHECK (from (6000 * 6 + 1280, 6000 * 16 - 1280) < 1e-5);
+        CHECK (from (6000 * 22, 6000) > 0.01); // the next time round it plays
+    }
     // A key held while the host skips a while (a frozen track) still holds the drum.
     {
         Instance a (rate);

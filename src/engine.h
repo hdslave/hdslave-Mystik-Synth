@@ -622,14 +622,14 @@ public:
 
 #ifndef MYSTIK_SP16
     bool repeatToCome (uint32_t frames) { return fx.repeatToCome (frames, playing); }
-    // The host ran nothing for a while (its steady_time tells): asleep with the song stopped and Volume or Echo down, or a
-    // track it left out. The echo's repeats, the tank's and the drum's own ring and the hits still queued stood still
-    // meanwhile and would come late: they are gone. A held key keeps the drum, and Open's drone starts again at once.
-    [[gnu::cold, gnu::noinline]] void slept()
+    // The host ran nothing for `frames` (its steady_time tells): asleep with the song stopped and Volume or Echo down, or
+    // a track it left out. The echo's repeats, the tank's and the drum's own ring and the hits still queued stood still
+    // meanwhile and would come late: they are gone. A held key keeps its Hold, and Open's drone starts again at once.
+    [[gnu::cold, gnu::noinline]] void slept (uint64_t frames)
     {
+        now += frames;
         queueSize = 0, slideHeld = false;
-        if (owner < 0)
-            voice.choke(), fx.cut(), voiceDirty = true;
+        voice.slept (frames, owner >= 0), voiceDirty = true;
         fx.forget();
     }
 #endif

@@ -393,6 +393,23 @@ public:
         idle = true;
     }
 
+#ifndef MYSTIK_SP16
+    // The host ran nothing for `frames` (Engine::slept): the strike, its ring, bend and glide are over by now, and the
+    // accent capacitor and the light's history drain as over the drum's own sleep. While its key is held, Hold lights
+    // the gate again, from dark.
+    [[gnu::cold, gnu::noinline]] void slept (uint64_t frames, bool keyHeld)
+    {
+        const bool holding = held && keyHeld;
+        choke();
+        const double ticks = (double) (frames >> 2);
+        cap *= (float) std::pow ((double) capDrain, ticks);
+        history *= (float) std::pow (1.0 - (double) historyCoef, ticks);
+        bendSemis = 0.0f, note = noteTarget, sliding = false;
+        if (holding)
+            held = true, wake();
+    }
+#endif
+
     void wheel (float bendSemitones, float modWheel) { wheelSemis = bendSemitones, wheelFold = modWheel; }
 
     // `frames` at the host's rate into `out` (mono). True if they were all silence.

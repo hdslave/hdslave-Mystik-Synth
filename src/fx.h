@@ -280,10 +280,11 @@ public:
         return seconds;
     }
 
-    // The host ran nothing for a while (Engine::slept): what stood still in the echo and the tank is gone, as after a
-    // reset, but the knobs, the echo's time and Crush's clock stay as they are.
+    // The host ran nothing for a while (Engine::slept): what stood still in the DC blocker, Crush, the echo and the tank
+    // is gone, as after a reset, but the knobs, the echo's time and Crush's clock stay as they are.
     [[gnu::cold, gnu::noinline]] void forget()
     {
+        dcIn = dcOut = held = 0.0f;
         echoWritten = 0, echoQuiet = 1u << 30, repeatDue = 0;
         absorbL = absorbR = hpInL = hpInR = hpOutL = hpOutR = 0.0f;
         if (springQuiet <= springMask)

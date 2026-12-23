@@ -1078,7 +1078,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
 #else
     // More time gone by than the last call's frames: the host slept in between (hdslaveOS counts it; others may tell none).
     const int64_t steady = process->steady_time;
-    if (steady > p.steadyNext && p.steadyNext >= 0) p.engine.slept();
+    if (steady > p.steadyNext && p.steadyNext >= 0) p.engine.slept ((uint64_t) (steady - p.steadyNext));
     p.steadyNext = steady >= 0 ? steady + frames : -1;
     // Values the main thread changed (a state, a preset, the page): looked through only when it wrote some.
     if (p.mainChanged.exchange (false, std::memory_order_acquire))

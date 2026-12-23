@@ -2,14 +2,16 @@
 //
 //   PLAY  the vactrol's light on a chrome smiley (the model's own light level), the ring of steps around it (accents,
 //         slides, the step playing), a phosphor scope; the wheel picks which three controls K1-K3 hold, Push starts and
-//         stops the sequencer, Shift + Push regenerates.
-//   SEQ   the 16 steps as lanes (pitch, trig, stroke, chance): the wheel picks a step, Push cycles its trig, Shift +
-//         Push plays it; K1-K3 are its Pitch, Stroke and Chance.
+//         stops the sequencer.
+//   SEQ   the 16 steps as lanes (pitch, trig, stroke, chance): the wheel picks a step, Push cycles its trig; K1-K3 are
+//         its Pitch, Stroke and Chance. The pads play the steps.
 //   SKIN OSC GATE FX MODE   lists (the wheel moves, Push edits, K1-K3 hold the row and the next two) beside a picture
 //         of what they do: the membrane's modes, the folded wave, the gate's response at its present light and the
 //         light's trail, the effects, the sequencer mode's own machine.
-// Minus and Plus turn the pages; Shift shows the controls. Each region is redrawn only when what it shows changed, and
-// animation (the orb, the scope, the playhead, the gate's curve) is held to 25 frames a second.
+// Minus and Plus turn the pages; Shift shows the controls. Shift + Push regenerates on PLAY and plays the step picked on
+// SEQ, but only from a host that sends it: hdslaveOS and Melodee keep it for Back, so no hint names it. Each region
+// is redrawn only when what it shows changed, and animation (the orb, the scope, the playhead, the gate's curve) is held
+// to 25 frames a second.
 #pragma once
 
 #include "engine.h"
@@ -610,7 +612,9 @@ private:
         // Scale and seed.
         formatted (ParamId::tune, s);
         char line[96];
-        std::snprintf (line, sizeof (line), "%s from %s", scaleChoices[std::clamp (ival (ParamId::scale), 0, 11)], s);
+        const char* scaleName = scaleChoices[std::clamp (ival (ParamId::scale), 0, 11)];
+        if (std::snprintf (line, sizeof (line), "%s from %s", scaleName, s) > 21) // what the panel holds
+            std::snprintf (line, sizeof (line), "%s %s", scaleName, s);
         r.text (6, 42, line, ink::soft);
         std::snprintf (line, sizeof (line), "SEED %04d   %s", ival (ParamId::seed), bodyChoices[std::clamp (ival (ParamId::body), 0, bodyCount - 1)]);
         r.text (6, 56, line, ink::muted);
@@ -739,7 +743,7 @@ private:
     {
         using namespace hdui;
         r.box (0, 3, 128, 136, ink::field);
-        r.tab (0, 3, page == gate ? 73 : 62, 15, ink::violet);
+        r.tab (0, 3, page == gate ? 68 : 62, 15, ink::violet);
         r.box (0, 138, 128, 1, ink::rule);
         for (int x = 110; x < 126; x += 4) r.line (x, 138, x + 3, 135, ink::violet);
         switch (page)
@@ -820,13 +824,19 @@ private:
             for (int y = cy - 32; y <= cy + 32; y += 8)
                 r.dot (x, y, ink::rule);
         r.box (x0, cy, 116, 1, ink::grid);
-        int last = cy;
+        // Folded off centre the wave is up to twice as tall: drawn to fit, or it runs over the words above and below.
+        float trace[116], tallest = 1.0f;
         for (int x = 0; x < 116; ++x)
         {
             const float ph = (float) x / 115.0f;
             float y = sinTurns (ph + pm * sinTurns (ph * ratio));
             y += foldMix * (sinTurns (g * y + bias) - sinTurns (bias) - y);
-            const int py = cy - (int) std::lround (y * (float) amp);
+            trace[x] = y, tallest = std::max (tallest, std::fabs (y));
+        }
+        int last = cy;
+        for (int x = 0; x < 116; ++x)
+        {
+            const int py = cy - (int) std::lround (trace[x] / tallest * (float) amp);
             for (int depth = 1; depth <= 3; ++depth)
             {
                 const int offset = depth * 3;
@@ -861,7 +871,7 @@ private:
         r.text (5, 6, "RESPONSE", ink::bg);
         char s[24];
         formatted (ParamId::gateMode, s);
-        r.right (122, 7, s, ink::paper);
+        r.right (125, 7, s, ink::paper); // "VCA 100%" ends clear of the label
         constexpr int x0 = 6, y0 = 22, w = 116, hgt = 56;
         r.frame (x0 - 1, y0 - 1, w + 2, hgt + 2, ink::grid);
         for (int f : { 100, 1000, 10000 })
@@ -930,13 +940,13 @@ private:
         float level = 1.0f;
         for (int n = 0; n < 7 && level > 0.03f; ++n)
         {
-            const int x = 12 + n * 16, h = (int) std::lround (level * 24.0f);
+            const int x = 12 + n * 16, h = (int) std::lround (level * 20.0f); // under the echo's time
             r.box (x, 124 - h, 5, h, n % 2 ? ink::cyan : ink::acid);
             level *= std::min (fb, 1.0f);
         }
         char s[24];
         formatted (ParamId::echoTime, s);
-        r.right (122, 98, s, ink::soft);
+        r.right (122, 92, s, ink::soft);
         r.box (6, 125, 116, 1, ink::rule);
     }
 
@@ -993,9 +1003,14 @@ private:
                 if (m == SeqMode::euclid) std::snprintf (s, sizeof (s), "E(%d,%d)", pulses, len);
                 else if (m == SeqMode::rhythm) std::snprintf (s, sizeof (s), "%s", rhythmChoices[std::clamp (ival (ParamId::rhythm), 0, rhythmCount - 1)]);
                 else std::snprintf (s, sizeof (s), "%d/%d", count, len);
-                const int width = (int) std::strlen (s) * font::glyphWidth;
-                r.box (cx - width / 2 - 3, cy - 7, width + 6, 13, ink::field);
-                r.centre (cx, cy - 6, s, ink::paper);
+                // A name too wide for the ring ("Rumba Clave") takes two lines, or it covers the strokes beside it.
+                char* second = std::strlen (s) > 9 ? std::strchr (s, ' ') : nullptr;
+                if (second != nullptr) *second++ = 0;
+                const int width = (int) std::max (std::strlen (s), second != nullptr ? std::strlen (second) : 0) * font::glyphWidth;
+                const int above = second != nullptr ? 6 : 0;
+                r.box (cx - width / 2 - 3, cy - 7 - above, width + 6, 13 + 2 * above, ink::field);
+                r.centre (cx, cy - 6 - above, s, ink::paper);
+                if (second != nullptr) r.centre (cx, cy - 6 + above, second, ink::paper);
                 break;
             }
             case SeqMode::turing:
@@ -1111,12 +1126,16 @@ private:
     void legend (const Raster& r) const
     {
         using namespace hdui;
-        // Each card: a control, what it does, and (under) what it does with Shift.
+        // Each card: a control, what it does, and (under) what it does with Shift, or another way in.
         const char* top[3] = { "WHEEL", "PUSH", "MINUS / PLUS" };
         const char* plain[3] = { "Move", "Edit", "Page" };
         const char* shifted[3] = { "", "", "" };
-        if (page == play) plain[0] = "Pick trio", plain[1] = "Seq on/off", shifted[1] = "+SH Regenerate";
-        else if (page == seq) plain[0] = "Pick step", plain[1] = "Cycle trig", shifted[1] = "+SH Play step";
+        if (page == play) plain[0] = "Pick trio", plain[1] = "Seq on/off", shifted[2] = "Regen in MODE";
+        else if (page == seq)
+        {
+            plain[0] = "Pick step", plain[1] = "Cycle trig";
+            if (val (ParamId::seqOn) >= 0.5f) shifted[0] = "Pads play it";
+        }
         else if (editing) plain[0] = "Value", shifted[0] = "+SH Fine", plain[1] = "Done", plain[2] = "Coarse value";
         else shifted[1] = "Buttons press";
         for (int k = 0; k < 3; ++k)

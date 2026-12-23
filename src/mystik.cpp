@@ -231,7 +231,8 @@ void askToReport (Plugin& p)
 }
 
 // The values the page set, told to the host (its copy, its automation and its knobs follow). Retried if the queue is
-// full.
+// full. `in`: this block's events, told before they are applied. A value among them (a pot, automation) is the later
+// one and stands here: the page's own, told after it, would leave the host with the older of the two.
 void tellHost (Plugin& p, const clap_output_events* out, const clap_input_events* in)
 {
 #ifdef MYSTIK_SP16
@@ -240,13 +241,22 @@ void tellHost (Plugin& p, const clap_output_events* out, const clap_input_events
     else if (p.active || out)
         askToReport (p);
 #else
-    (void) in;
     if (out == nullptr || ! p.outgoing.any())
         return;
+    uint64_t theirs[RowBits::words] {};
+    for (uint32_t i = 0, count = in != nullptr ? in->size (in) : 0; i < count; ++i)
+    {
+        const auto* e = in->get (in, i);
+        if (e->space_id != CLAP_CORE_EVENT_SPACE_ID || e->type != CLAP_EVENT_PARAM_VALUE)
+            continue;
+        const int row = paramIndex (reinterpret_cast<const clap_event_param_value*> (e)->param_id);
+        if (row >= 0)
+            theirs[row >> 6] |= uint64_t (1) << (row & 63);
+    }
     bool refused = false;
     for (int w = 0; w < RowBits::words; ++w)
     {
-        uint64_t rows = p.outgoing.word[w].exchange (0, std::memory_order_acquire);
+        uint64_t rows = p.outgoing.word[w].exchange (0, std::memory_order_acquire) & ~theirs[w];
         while (rows != 0)
         {
             const uint32_t row = (uint32_t) (w * 64 + __builtin_ctzll (rows));
@@ -640,7 +650,7 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
     // Publish a regenerated Seed now, with the same retry as process.
     if (p.active) publishSeed (p);
 #else
-    tellHost (p, out, in);
+    tellHost (p, out, nullptr); // after the flush's own values: each at its value now
 #endif
     tellReports (p, out, 0, false);
     if (changed)
@@ -688,7 +698,8 @@ bool readAll (const clap_istream* s, void* data, uint64_t size)
 // Every value at once, from the main thread (a state or a preset loaded). Edits the page still had to tell are
 // dropped: the loaded values win. The voice settles on them whole at the next block. The sequencer's own state
 // (its place, its modes' memory, hits still queued, held keys) is the performance's, not the patch's, and
-// survives the load; a new Seed, Rule or Seq Mode among the values reseeds it through Engine::set as usual.
+// survives the load; a new Seed, Rule or Seq Mode among the values reseeds it through Engine::set as usual, and a Seq
+// Mode that leaves Bounce drops the hits its ball still had to come.
 void setAll (Plugin& p, const float* values)
 {
 #ifdef MYSTIK_SP16

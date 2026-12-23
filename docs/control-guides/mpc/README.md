@@ -4,6 +4,8 @@ Strike a resonant drum body, shape its low-pass gate and program articulations p
 
 Interface version **0.4.1**. Use Minus and Plus for pages. On parameter lists, the wheel selects a row. The bottom three controls follow that selection.
 
+The pictures and their text show 0.4.1. Its Shift + Push doesn't reach the page: Melodee and hdslaveOS use it for Back. Regenerate is a row of the Mode list, and with the Sequencer on the pads play their steps.
+
 [![Mystik on MPC Sample with labeled controls](overview.webp)](overview.webp)
 
 <details>

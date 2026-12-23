@@ -2697,6 +2697,62 @@ void testScreenReportRetry()
     }
 }
 
+// The page sets a value and the host (a pot, automation) the same one in the block that would tell it: the host's is the
+// later, so the plug-in plays it and the page's older one is not told after it. Another value the page set still is.
+void testHostValueBeatsPage()
+{
+    enum Call { block, activeFlush, inactiveFlush };
+    for (const Call call : { block, activeFlush, inactiveFlush })
+        for (const bool refusedFirst : { false, true })
+            for (const char* name : { "Sequencer", "Trig 3" })
+            {
+                Instance a;
+                a.setup ({ { "Rate", a.valueOf ("Rate", "1/4") } });
+                const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+                auto in = [&] (uint32_t kind, int value) { const melodee_screen_input_t e { kind, value, 0 }; CHECK (screen->input (a.plugin, &e)); };
+                const bool page = std::strcmp (name, "Sequencer") == 0;
+                const char* other = page ? "Trig 1" : "Sequencer";
+                const double theirs = page ? 1.0 : 4.0;
+                if (call == inactiveFlush) deactivate (a);
+                in (MELODEE_SCREEN_PUSH, 0); // the Sequencer off
+                in (MELODEE_SCREEN_STEP, 1);
+                in (MELODEE_SCREEN_PUSH, 0); // step 1's trig
+                in (MELODEE_SCREEN_WHEEL, 2);
+                in (MELODEE_SCREEN_PUSH, 0); // and step 3's
+                CHECK (a.value (name) != theirs);
+                double copy = a.value (name); // the host's copy: what it sent, then what it is told in the same call
+                std::vector<float> l, r;
+                auto send = [&] (OutEvents& out, bool withValue) {
+                    if (call == block)
+                        a.render (128, 128, l, r, [] (uint64_t) { return stopped(); },
+                                  [&] (uint64_t, uint32_t, Events& e) { if (withValue) a.set (e, name, theirs); }, &out);
+                    else
+                    {
+                        Events e;
+                        if (withValue) a.set (e, name, theirs);
+                        a.params->flush (a.plugin, &e.in, &out.out);
+                    }
+                    if (withValue) copy = theirs;
+                    for (const auto& [id, v] : out.values)
+                        if (id == a.id (name)) copy = v;
+                };
+                if (refusedFirst) // the page's value kept from a full queue is as old
+                {
+                    OutEvents full;
+                    full.refused = a.id (name);
+                    send (full, false);
+                }
+                OutEvents out, after;
+                send (out, true);
+                send (after, false);
+                CHECK (a.value (name) == theirs);
+                CHECK (copy == theirs);
+                CHECK (refusedFirst || out.count (a.id (other), a.value (other)) == 1);
+                if (call == inactiveFlush) reactivate (a);
+                if (page) CHECK (peakOf (a.play (24000)) > 1e-3); // and the engine runs on it
+            }
+}
+
 // The echo's loop high-passes at 20 Hz: at Repeats 97 % with Absorb 100 % (a loop gain just over 1 at DC) the folded
 // Acid Gate's offset and rumble die away instead of building up for ever.
 void testEchoDc()
@@ -2891,6 +2947,74 @@ void testStopQueue()
         const auto played = flam (false);
         CHECK (peakOf (played, 13000, 16000) > 0.005); // the main hit landed about 12,956
         CHECK (flam (true) == played);
+    }
+}
+
+// Bounce queues a whole cycle's hits at its first clock (up to 32 s of them). Seq Mode leaving Bounce, by a knob or with a
+// patch loaded, drops those still to come; a patch loaded in Bounce keeps them, as any hit queued survives a load. The
+// ball's gate end stays, so Hold does not ring on.
+void testLeaveBounce()
+{
+    const uint64_t leaveAt = 24064; // half a second into a cycle of eight: hits from there on for four seconds more
+    auto patch = [] (Instance& a, const char* mode, double hold) {
+        auto v = clickPatch();
+        v.push_back ({ "Rate", a.valueOf ("Rate", "1/8") });
+        v.push_back ({ "Density", 0.5 }); // nine hits; and Pattern fills no rests
+        v.push_back ({ "Curve", 1.0 });
+        v.push_back ({ "Hold", hold });
+        v.push_back ({ "Seq Mode", a.valueOf ("Seq Mode", mode) });
+        if (std::strcmp (mode, "Bounce") != 0) // and its own steps all rest
+            for (int s = 1; s <= 16; ++s) v.push_back ({ "Trig " + std::to_string (s), 0.0 });
+        return v;
+    };
+    auto stateOf = [&] (const char* mode, double hold) {
+        std::vector<uint8_t> saved;
+        clap_ostream out { &saved, [] (const clap_ostream* s, const void* data, uint64_t size) -> int64_t {
+            auto* bytes = static_cast<std::vector<uint8_t>*> (s->ctx);
+            bytes->insert (bytes->end(), (const uint8_t*) data, (const uint8_t*) data + size);
+            return (int64_t) size;
+        } };
+        Instance src;
+        src.setup (patch (src, mode, hold));
+        CHECK (src.state->save (src.plugin, &out));
+        return saved;
+    };
+    auto load = [] (Instance& a, const std::vector<uint8_t>& saved) {
+        struct Reader { const std::vector<uint8_t>* data; size_t at; } reader { &saved, 0 };
+        clap_istream in { &reader, [] (const clap_istream* s, void* data, uint64_t size) -> int64_t {
+            auto* r = static_cast<Reader*> (s->ctx);
+            const size_t n = std::min<size_t> ((size_t) size, r->data->size() - r->at);
+            std::memcpy (data, r->data->data() + r->at, n);
+            r->at += n;
+            return (int64_t) n;
+        } };
+        CHECK (a.state->load (a.plugin, &in));
+    };
+    enum Way { stay, knob, loadRests, loadBounce };
+    auto scene = [&] (Way way, double hold) {
+        const auto saved = stateOf (way == loadBounce ? "Bounce" : "Pattern", hold);
+        Instance a;
+        a.setup (patch (a, "Bounce", hold));
+        std::vector<float> l, r;
+        a.render (48000 * 5, 128, l, r, [] (uint64_t at) { return playingFrom (0.0, 120.0, 48000.0, at); }, [&] (uint64_t at, uint32_t, Events& e) {
+            if (at != leaveAt) return;
+            if (way == loadRests || way == loadBounce) load (a, saved);
+            if (way != knob) return;
+            a.set (e, "Seq Mode", a.valueOf ("Seq Mode", "Pattern"));
+            for (int s = 1; s <= 16; ++s) a.set (e, "Trig " + std::to_string (s), 0.0);
+        });
+        return l;
+    };
+    const auto ball = scene (stay, 0.0);
+    CHECK (peakOf (ball, 0, leaveAt) > 0.01);
+    CHECK (peakOf (ball, leaveAt + 4800, 48000 * 4) > 1e-3);
+    CHECK (scene (loadBounce, 0.0) == ball);
+    for (const Way way : { knob, loadRests })
+    {
+        const auto left = scene (way, 0.0);
+        CHECK (std::equal (left.begin(), left.begin() + (long) leaveAt, ball.begin()));
+        CHECK (peakOf (left, leaveAt + 4800) < 1e-5);
+        CHECK (peakOf (scene (way, 0.6), 48000 * 9 / 2) < 1e-4); // the ball's gate end, at 95 % of its cycle (3.8 s)
     }
 }
 
@@ -3358,6 +3482,103 @@ void demos (const std::string& folder)
 // 0.4: the drum map hdslaveOS reads from the binary (Melodee's plugin_files.h finds `{"pad_layout"` in the .clap):
 // with it, a plug-in track plays its pads as Drums, pads A01-A16 keys 36-51 whatever the octave, and the Keys page
 // names them. Read as Melodee's drum_map.h does: one object, its "levels" each a name and a note.
+// Every text on the page stays inside its panel and clear of what is drawn beside it, at the longest a value gets.
+void testScreenText()
+{
+    Instance a;
+    const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+    CHECK (screen != nullptr);
+    if (screen == nullptr) return;
+    using Pixels = std::vector<uint32_t>;
+    uint64_t now = 1000;
+    auto page = [&] (int turns) { const melodee_screen_input_t e { MELODEE_SCREEN_STEP, 1, 0 }; for (int k = 0; k < turns; ++k) CHECK (screen->input (a.plugin, &e)); };
+    auto draw = [&] (const std::vector<std::pair<std::string, double>>& values) {
+        a.setup (values);
+        Pixels pixels (MELODEE_SCREEN_WIDTH * MELODEE_SCREEN_PAGE_HEIGHT, 0);
+        melodee_screen_frame_t f {};
+        f.pixels = pixels.data(), f.area = MELODEE_SCREEN_PAGE, f.redraw_all = 1, f.time_ms = now += 100;
+        f.width = f.stride = MELODEE_SCREEN_WIDTH, f.height = MELODEE_SCREEN_PAGE_HEIGHT;
+        CHECK (screen->draw (a.plugin, &f));
+        return pixels;
+    };
+    struct Area { int x, y, w, h; };
+    auto each = [] (const Area& r, auto test) {
+        for (int y = r.y; y < r.y + r.h; ++y)
+            for (int x = r.x; x < r.x + r.w; ++x)
+                if (! test ((size_t) (y * MELODEE_SCREEN_WIDTH + x))) return false;
+        return true;
+    };
+    auto same = [&] (const Pixels& p, const Pixels& q, const Area& r) { return each (r, [&] (size_t i) { return p[i] == q[i]; }); };
+
+    // PLAY: Scale and Tune end inside the panel (its last column is 317).
+    bool inside = true;
+    for (int scale = 0; scale < 12; ++scale)
+        for (int k = 0; k <= 60; ++k)
+        {
+            const auto p = draw ({ { "Scale", scale }, { "Tune", -36.0 + 1.2 * k } });
+            inside &= each ({ 318, 132, 2, 16 }, [&] (size_t i) { return p[i] == p[318]; });
+        }
+    CHECK (inside);
+    // OSC: the wave leaves its title, the ratio and the values under it as a plain wave does.
+    page (3);
+    bool clear = true;
+    const std::vector<std::pair<std::string, double>> plain { { "Timbre", 0.0 }, { "FM Index", 0.0 }, { "Symmetry", 0.0 }, { "Bloom", 0.0 }, { "FM Ratio", 14 } };
+    const auto sine = draw (plain);
+    for (double symmetry : { -1.0, -0.6, -0.3, 0.3, 0.6, 1.0 })
+        for (double timbre : { 0.3, 0.7, 1.0 })
+            for (double index : { 0.0, 0.5, 1.0 })
+            {
+                const auto p = draw ({ { "Symmetry", symmetry }, { "Timbre", timbre }, { "FM Index", index } });
+                clear &= same (p, sine, { 188, 29, 128, 20 }) && same (p, sine, { 188, 126, 60, 40 });
+            }
+    CHECK (clear);
+    // GATE: every Gate Mode's text is clear of the picture's label (its violet tab as "Combo" leaves it).
+    page (1);
+    const auto combo = draw ({ { "Gate Mode", 0.5 } });
+    const uint32_t violet = combo[30 * MELODEE_SCREEN_WIDTH + 189];
+    bool label = true;
+    for (int k = 0; k <= 100; ++k)
+    {
+        const auto p = draw ({ { "Gate Mode", k / 100.0 } });
+        label &= each ({ 188, 29, 128, 15 }, [&] (size_t i) { return combo[i] != violet || p[i] == violet; });
+    }
+    CHECK (label);
+    // FX: Echo Time stands over the echo's taps, however loud they stay.
+    page (1);
+    bool over = true;
+    for (int time = 0; time < 12; ++time)
+        over &= same (draw ({ { "Echo Time", time }, { "Repeats", 0.0 } }), draw ({ { "Repeats", 1.0 } }), { 270, 118, 46, 12 });
+    CHECK (over);
+    // MODE: a rhythm's name covers none of its strokes (a disc each on the ring).
+    page (1);
+    bool strokes = true;
+    for (int rhythm = 0; rhythm < mystik::rhythmCount; ++rhythm)
+    {
+        const auto p = draw ({ { "Seq Mode", a.valueOf ("Seq Mode", "Rhythm") }, { "Rhythm", rhythm } });
+        const uint32_t field = p[(26 + 74 + 55) * MELODEE_SCREEN_WIDTH + 188 + 64]; // under the ring
+        for (int i = 0, len = mystik::rhythmLength (rhythm); i < len; ++i)
+        {
+            const double turn = 2.0 * M_PI * i / len - M_PI / 2.0;
+            const int x = 252 + (int) std::lround (42.0 * std::cos (turn)), y = 100 + (int) std::lround (42.0 * std::sin (turn));
+            if (mystik::rhythmStroke (rhythm, i) >= 0)
+                strokes &= each ({ x - 4, y - 3, 9, 7 }, [&] (size_t k) { return p[k] != field; });
+        }
+    }
+    CHECK (strokes);
+}
+
+// hdslaveOS and Melodee keep Shift + Push for Back on every page: no hint may name it. (The page takes it from a host
+// that does send it: testScreen.)
+void testPageHints (const char* path)
+{
+    std::ifstream f (path, std::ios::binary);
+    const std::string bytes ((std::istreambuf_iterator<char> (f)), std::istreambuf_iterator<char>());
+    auto prints = [&] (const char* text) { return bytes.find (text) != std::string::npos; };
+    CHECK (! prints ("+SH Regenerate"));
+    CHECK (! prints ("+SH Play step"));
+    CHECK (prints ("Regen in MODE") && prints ("Pads play it")); // the other ways in
+}
+
 void testPadMap (const char* path)
 {
     std::ifstream f (path, std::ios::binary);
@@ -3451,16 +3672,20 @@ int main (int argc, char** argv)
     run ("seedretry", testSeedReportRetry);
     run ("pageretry", testScreenReportRetry);
     run ("afterhost", testReportAfterHostValue);
+    run ("hostoverpage", testHostValueBeatsPage);
     run ("echo-dc", testEchoDc);
     run ("wrap", testWrap);
     run ("framezero", testFrameZero);
     run ("stopqueue", testStopQueue);
+    run ("leavebounce", testLeaveBounce);
     run ("echoreset", testEchoReset);
     run ("settle", testSettle);
     run ("press", testPress);
     run ("extremes", testExtremes);
     run ("padlights", testPadLights);
     run ("screen", [&] { testScreen (argv[2]); });
+    run ("screentext", testScreenText);
+    run ("pagehints", [&] { testPageHints (argv[1]); });
     run ("demos", [&] { demos (argv[2]); });
     entry->deinit();
     std::printf ("%d checks, %d failed\n", checks, failures);

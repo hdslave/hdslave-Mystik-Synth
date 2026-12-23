@@ -153,6 +153,8 @@ public:
     {
         if (id >= ParamId::count || knob[id] == v)
             return;
+        if (id == ParamId::seqMode && mode() == SeqMode::bounce)
+            dropBall();
         knob[id] = v;
         if (id <= ParamId::glide || id == ParamId::human)
             voiceDirty = true;
@@ -668,11 +670,12 @@ private:
     // A step's clock may be any number, a negative one too: a host's pre-roll before the song's top plays the steps
     // that lead into step 1 (clock -1 is the last of the pattern), each with its gate end. What is no step is marked
     // far below them: a key's or the page's strike and a ball's gate end (noClock), a step pad's further hits
-    // (padClock), the page's audition's gate end (auditionClock).
+    // (padClock), the page's audition's gate end (auditionClock), a ball's hits (ballClock).
     static constexpr int64_t noClock = std::numeric_limits<int64_t>::min();
     static constexpr int64_t padClock = noClock + 1;
     static constexpr int64_t auditionClock = noClock + 2;
-    static bool isStep (int64_t k) { return k > auditionClock; }
+    static constexpr int64_t ballClock = noClock + 3;
+    static bool isStep (int64_t k) { return k > ballClock; }
     // Every key is a pad with the sequencer on: its step.
     bool isPad (int) const { return seqOn(); }
     // A key as a step pad (Reverie's rule, its bank held to -2..+3 so banks A-D are 0 to +3 octaves): its slot 0-15
@@ -1169,7 +1172,7 @@ private:
             if (j == 0)
                 voice.strike (h);
             else
-                enqueue (now + (uint64_t) std::max (1.0, at + jitter), Queued::hit, h, noClock, true);
+                enqueue (now + (uint64_t) std::max (1.0, at + jitter), Queued::hit, h, ballClock, true);
             at += gap, gap *= r;
         }
         enqueue (now + (uint64_t) std::max (1.0, 0.95 * cycle), Queued::release, Hit {}, noClock);
@@ -1330,6 +1333,13 @@ private:
     {
         dropQueued ([] (const Queued& q) { return q.kind == Queued::hit && (q.clock == padClock || q.clock == auditionClock); });
         liveHitsQueued = false;
+    }
+
+    // Seq Mode leaves Bounce (a knob, a preset or a state): the hits its balls have still to come, up to a whole cycle's,
+    // are dropped. Their gate end stays: it ends Hold, unless a step of the new mode takes the drum first.
+    void dropBall()
+    {
+        dropQueued ([] (const Queued& q) { return q.kind == Queued::hit && q.clock == ballClock; });
     }
 
     // --- For the screen --------------------------------------------------------------------------------------------

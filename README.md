@@ -84,12 +84,13 @@ ignore it.
 
 ## Playing it
 
-Minus and Plus turn the pages; Shift shows what the controls do on the page in view.
+Minus and Plus turn the pages; Shift shows what the controls do on the page in view. hdslaveOS and Melodee keep
+Shift + Push for themselves (Back); from a host that sends it, it is Regenerate on PLAY and plays the picked step on SEQ.
 
 | Page | Picture | Wheel | Push | K1 / K2 / K3 |
 |---|---|---|---|---|
-| PLAY | a chrome smiley whose green enamel follows the vactrol’s light, the ring of steps (accents, slides, the step playing), a phosphor scope, the gate's cutoff now | picks a trio for the pots: TONE, HIT, SKIN, WEIRD, GROOVE, SPACE | Sequencer on/off; Shift + Push: Regenerate | the trio (TONE: Timbre, Decay, Resonance) |
-| SEQ | 16 lanes: pitch, trig, stroke letter, chance; the step playing lit | picks a step | cycles its trig (Rest, Hit, Accent, Slide, Acc+Slide); Shift + Push plays it | its Pitch, Stroke, Chance |
+| PLAY | a chrome smiley whose green enamel follows the vactrol’s light, the ring of steps (accents, slides, the step playing), a phosphor scope, the gate's cutoff now | picks a trio for the pots: TONE, HIT, SKIN, WEIRD, GROOVE, SPACE | Sequencer on/off (Regenerate is a row of MODE) | the trio (TONE: Timbre, Decay, Resonance) |
+| SEQ | 16 lanes: pitch, trig, stroke letter, chance; the step playing lit | picks a step | cycles its trig (Rest, Hit, Accent, Slide, Acc+Slide); with the Sequencer on, its pad plays it | its Pitch, Stroke, Chance |
 | SKIN | the body's modes as struck at Position, the drum head | moves the cursor (Push to edit: the wheel then sets the value, Shift + wheel finely, Minus/Plus coarsely) | edit / done | the cursor's row and the next two |
 | OSC | one cycle of the oscillator as folded, at the gate's present light | as SKIN | | |
 | GATE | the gate's response now (20 Hz to 20 kHz) and the light's last 1.4 s | as SKIN | | |
@@ -236,7 +237,8 @@ The modes:
   gate, accents and slides. Locked it loops; open it wanders.
 - **Automaton**: an elementary cellular automaton on a ring of Length cells, a generation each pass, live cells
   playing their steps. The MODE page draws its history.
-- **Bounce**: a ball dropped each cycle: its bounces quicken and soften, each playing the next step.
+- **Bounce**: a ball dropped each cycle: its bounces quicken and soften, each playing the next step. Another Seq Mode,
+  by the knob or with a patch loaded, ends the ball there.
 - **Rhythm**: a traditional timeline and its strokes (a doumbek's dum and tek, a tabla's dha and na, a conga's heel,
   toe, slap and open), its pitches from the steps.
 

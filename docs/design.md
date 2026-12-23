@@ -162,7 +162,7 @@ the editing cursor independently of playback.
 
 Minus and Plus move through seven pages. PLAY surrounds a chrome smiley with the active step ring. Its enamel
 brightens with the gate’s light, and a strike sends a ripple out to the steps. The scope shows the live voice.
-The wheel selects a trio for K1–K3, Push toggles the sequencer, and Shift + Push regenerates the pattern.
+The wheel selects a trio for K1–K3, and Push toggles the sequencer. Regenerate is a row of MODE.
 SEQ groups the 16 lanes in fours. The wheel picks a step, Push cycles its trigger, and K1–K3 set pitch, stroke,
 and chance. SKIN shows the membrane modes, OSC the folded waveform, GATE the current response and light history,
 FX the signal chain, and MODE the active sequencer algorithm. On these pages the wheel moves the cursor, Push

@@ -40,6 +40,8 @@ const clap_plugin_entry* entry = nullptr;
 const clap_plugin_factory* factory = nullptr;
 
 int rescans = 0, textRescans = 0, callbacks = 0, flushes = 0, paints = 0, processRequests = 0, presetsLoaded = 0, presetErrors = 0;
+int tailChanges = 0, tailChangesOutside = 0; // told of a new tail; and told outside the audio thread's process call
+bool processing = false;
 int padCalls = 0, mpcHost = 0; // 2: a host with pad lights and MUTE / ERASE, 1: an older one with the keys alone
 bool padsLit = false;          // the plug-in's lights are on
 uint32_t padColours[16] {}, pageKeys = 0;
@@ -65,6 +67,8 @@ const void* hostExtension (const clap_host*, const char* id)
     if (std::strcmp (id, CLAP_EXT_LOG) == 0) return &log;
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &params;
     if (std::strcmp (id, CLAP_EXT_PRESET_LOAD) == 0) return &presetLoad;
+    static const clap_host_tail tail { [] (const clap_host*) { ++tailChanges, tailChangesOutside += ! processing; } };
+    if (std::strcmp (id, CLAP_EXT_TAIL) == 0) return &tail;
     return nullptr;
 }
 
@@ -231,7 +235,9 @@ struct Instance
             p.audio_outputs_count = 1;
             p.in_events = &e.in;
             p.out_events = out ? &out->out : &ignored.out;
+            processing = true;
             CHECK (plugin->process (plugin, &p) != CLAP_PROCESS_ERROR);
+            processing = false;
         }
     }
     void set (Events& e, const std::string& name, double value) { e.param (0, id (name), value); }
@@ -3482,6 +3488,168 @@ void demos (const std::string& folder)
 // 0.4: the drum map hdslaveOS reads from the binary (Melodee's plugin_files.h finds `{"pad_layout"` in the .clap):
 // with it, a plug-in track plays its pads as Drums, pads A01-A16 keys 36-51 whatever the octave, and the Keys page
 // names them. Read as Melodee's drum_map.h does: one object, its "levels" each a name and a note.
+// hdslaveOS stops running an instrument (plugin/idle_gate.h) after half a second under -100 dB with the song stopped and
+// no key held, whatever its tail; a MIDI event, a value or its own request_process runs the next block and starts the
+// half second again. A repeat after a longer gap must come in its time all the same, and the drum must still get to
+// sleep: once the echo has died, or while a runaway runs on in silence.
+void testEchoGaps()
+{
+    constexpr double rate = 44100.0;
+    constexpr uint32_t block = 128;
+    struct Cue { double at; int key; std::vector<std::pair<std::string, double>> values; }; // a key struck (0: none), values set
+    struct Heard { std::vector<float> l, r; double slept = 0.0, lastRun = 0.0; };
+    using Values = std::vector<std::pair<std::string, double>>;
+    auto play = [&] (bool gated, const Values& values, const std::vector<Cue>& cues, double bpm, double songUntil, double seconds) {
+        Instance a (rate);
+        a.setup ({ { "Sequencer", 0.0 }, { "Decay", 0.0 }, { "Ring", 0.0 }, { "Open", 0.0 }, { "Hold", 0.0 }, { "Memory", 0.0 }, { "Space", 0.0 }, { "Echo", 1.0 } });
+        a.setup (values);
+        Heard heard;
+        uint32_t quiet = 0;
+        std::vector<float> l (block), r (block);
+        const auto blocks = (int64_t) (seconds * rate / block);
+        for (int64_t b = 0; b < blocks; ++b)
+        {
+            const double t = (double) (b * block) / rate, end = (double) ((b + 1) * block) / rate;
+            const bool song = t < songUntil;
+            Events e;
+            bool held = false;
+            for (const auto& cue : cues)
+            {
+                if (cue.at >= t && cue.at < end)
+                {
+                    for (const auto& [name, v] : cue.values) a.set (e, name, v);
+                    if (cue.key > 0) e.note (0, CLAP_EVENT_NOTE_ON, (int16_t) cue.key, 1.0);
+                }
+                if (cue.key > 0 && cue.at + 0.02 >= t && cue.at + 0.02 < end) e.note (0, CLAP_EVENT_NOTE_OFF, (int16_t) cue.key, 0.0);
+                held |= cue.key > 0 && t > cue.at && t < cue.at + 0.02;
+            }
+            const bool asked = processRequests != 0;
+            processRequests = 0;
+            if (! e.list.empty() || asked) quiet = 0;
+            if (gated && ! song && ! held && quiet >= (uint32_t) (rate / 2))
+            {
+                heard.slept += (double) block / rate;
+                heard.l.insert (heard.l.end(), block, 0.0f), heard.r.insert (heard.r.end(), block, 0.0f);
+                continue;
+            }
+            a.render (block, block, l, r, [&] (uint64_t) { return Transport { song, bpm, t * bpm / 60.0 }; }, [&] (uint64_t, uint32_t, Events& to) { to.list = e.list; });
+            heard.lastRun = end;
+            quiet = std::max (peakOf (l), peakOf (r)) > 1e-5 ? 0 : quiet + block;
+            heard.l.insert (heard.l.end(), l.begin(), l.end()), heard.r.insert (heard.r.end(), r.begin(), r.end());
+        }
+        return heard;
+    };
+    struct Scene { const char* name; Values values; std::vector<Cue> cues; double bpm, songUntil, seconds; };
+    for (const Scene& s : std::vector<Scene> {
+             { "a hit, a gap", { { "Echo Time", 11 }, { "Repeats", 0.3 } }, { { 0.1, 36, {} } }, 60.0, 0.0, 40.0 },
+             { "the longest", { { "Echo Time", 11 }, { "Repeats", 0.2 } }, { { 0.1, 36, {} } }, 40.0, 0.0, 40.0 },
+             { "a second hit between", { { "Echo Time", 11 }, { "Repeats", 0.3 } }, { { 0.1, 36, {} }, { 3.0, 38, {} } }, 60.0, 0.0, 40.0 },
+             { "through Space", { { "Echo Time", 11 }, { "Repeats", 0.3 }, { "Space", 0.3 }, { "Space Decay", 0.0 } }, { { 0.1, 36, {} } }, 60.0, 0.0, 40.0 },
+             { "after the song", { { "Echo Time", 11 }, { "Repeats", 0.3 } }, { { 1.8, 36, {} } }, 60.0, 2.0, 40.0 },
+             { "a longer time in the gap", { { "Echo Time", 8 }, { "Repeats", 0.2 } }, { { 0.1, 36, {} }, { 0.7, 0, { { "Echo Time", 11 } } } }, 60.0, 0.0, 40.0 },
+             { "Volume up in the gap", { { "Echo Time", 11 }, { "Repeats", 0.3 }, { "Volume", 0.0 } }, { { 0.1, 36, {} }, { 0.5, 0, { { "Volume", 0.7 } } } }, 60.0, 0.0, 40.0 } })
+    {
+        const Heard whole = play (false, s.values, s.cues, s.bpm, s.songUntil, s.seconds), gated = play (true, s.values, s.cues, s.bpm, s.songUntil, s.seconds);
+        double lost = 0.0, last = 0.0;
+        for (size_t i = 0; i < whole.l.size(); ++i)
+        {
+            const double loud = std::max (std::fabs (whole.l[i]), std::fabs (whole.r[i]));
+            if (loud <= 1e-5) continue;
+            last = (double) i / rate;
+            lost = std::max (lost, (double) std::max (std::fabs (whole.l[i] - gated.l[i]), std::fabs (whole.r[i] - gated.r[i])));
+        }
+        const bool inTime = lost < 1e-6, sleeps = last > 2.0 && gated.lastRun < last + 4.0;
+        CHECK (inTime);
+        CHECK (sleeps); // a delay and the gate's half second after the last sound
+        if (! inTime || ! sleeps) std::printf ("  %s: off by %g, last heard %.1f s, last run %.1f s\n", s.name, lost, last, gated.lastRun);
+    }
+    // Repeats at 105 %: it runs as long as it is heard, and sleeps when it is not.
+    const std::vector<Cue> hit { { 0.1, 36, {} } };
+    CHECK (play (true, { { "Echo Time", 11 }, { "Repeats", 1.0 } }, hit, 60.0, 0.0, 30.0).slept == 0.0);
+    CHECK (play (true, { { "Echo Time", 11 }, { "Repeats", 1.0 }, { "Volume", 0.0 } }, hit, 60.0, 0.0, 30.0).lastRun < 5.0);
+    CHECK (play (true, { { "Echo Time", 11 }, { "Repeats", 1.0 }, { "Echo", 0.003 } }, hit, 60.0, 0.0, 30.0).lastRun < 5.0);
+    CHECK (play (true, { { "Echo Time", 11 }, { "Repeats", 1.0 }, { "Echo", 0.0 } }, hit, 60.0, 0.0, 30.0).lastRun < 5.0);
+}
+
+// clap.tail: as long as Echo and Space ring after the drum, down to -100 dB, and not much longer; 0 with both off,
+// endless at 105 % Repeats; and the host told, from the audio thread, when it changes.
+void testTail()
+{
+    constexpr double rate = 44100.0;
+    const auto tailOf = [] (const Instance& a) { // as hdslaveOS reads it: an instrument that offers none has none
+        const auto* e = static_cast<const clap_plugin_tail*> (a.plugin->get_extension (a.plugin, CLAP_EXT_TAIL));
+        return e != nullptr ? (double) e->get (a.plugin) / a.rate : 0.0;
+    };
+    using Values = std::vector<std::pair<std::string, double>>;
+    struct Case { const char* name; Values values; double bpm; };
+    double dryEnds = 0.0;
+    for (const Case& c : std::vector<Case> {
+             { "off", { { "Echo", 0.0 }, { "Repeats", 1.0 }, { "Space", 0.0 }, { "Space Decay", 1.0 } }, 120.0 },
+             { "echo", { { "Echo", 1.0 }, { "Repeats", 0.5 }, { "Echo Time", 8 }, { "Absorb", 0.0 }, { "Space", 0.0 } }, 120.0 },
+             { "one repeat", { { "Echo", 1.0 }, { "Repeats", 0.0 }, { "Echo Time", 11 }, { "Space", 0.0 } }, 60.0 },
+             { "longest repeat", { { "Echo", 1.0 }, { "Repeats", 0.1 }, { "Echo Time", 11 }, { "Absorb", 0.0 }, { "Space", 0.0 } }, 20.0 },
+             { "loud, many repeats", { { "Echo", 1.0 }, { "Repeats", 0.8 }, { "Echo Time", 2 }, { "Absorb", 0.0 }, { "Space", 0.0 }, { "Drive", 1.0 }, { "Volume", 1.0 } }, 120.0 },
+             { "space", { { "Echo", 0.0 }, { "Space", 1.0 }, { "Space Decay", 0.5 } }, 120.0 },
+             { "short space", { { "Echo", 0.0 }, { "Space", 1.0 }, { "Space Decay", 0.0 } }, 120.0 },
+             { "long space, loud", { { "Echo", 0.0 }, { "Space", 1.0 }, { "Space Decay", 1.0 }, { "Drive", 1.0 }, { "Volume", 1.0 } }, 120.0 },
+             { "echo into space", { { "Echo", 1.0 }, { "Repeats", 0.4 }, { "Echo Time", 8 }, { "Absorb", 0.0 }, { "Space", 1.0 }, { "Space Decay", 0.8 } }, 120.0 } })
+    {
+        Instance a (rate);
+        a.setup ({ { "Sequencer", 0.0 }, { "Decay", 0.0 }, { "Ring", 0.0 }, { "Open", 0.0 }, { "Hold", 0.0 }, { "Memory", 0.0 } });
+        a.setup (c.values);
+        std::vector<float> l, r;
+        a.render ((uint32_t) rate * 25, 128, l, r, [&] (uint64_t) { return Transport { false, c.bpm, 0.0 }; }, [&] (uint64_t at, uint32_t, Events& e) {
+            if (at == 0) e.note (0, CLAP_EVENT_NOTE_ON, 36, 1.0);
+            if (at == 1280) e.note (0, CLAP_EVENT_NOTE_OFF, 36, 0.0);
+        });
+        double ends = 0.0;
+        for (size_t i = 0; i < l.size(); ++i)
+            if (std::fabs (l[i]) > 1e-5f || std::fabs (r[i]) > 1e-5f) ends = (double) i / rate;
+        const bool none = std::strcmp (c.name, "off") == 0;
+        if (none) dryEnds = ends;
+        const double ring = ends - dryEnds, tail = tailOf (a);
+        const bool honest = none ? tail == 0.0 && ends < 1.0 : ring > 0.2 && tail >= ring && tail <= 3.0 * ring;
+        CHECK (honest);
+        if (! honest) std::printf ("  %s: rings %.2f s, tail %.2f s\n", c.name, ring, tail);
+    }
+    // Told when it changes, once, and only then.
+    Instance a (rate);
+    const auto changesIn = [&] (const Values& values, double bpm = 120.0) {
+        const int before = tailChanges;
+        std::vector<float> l, r;
+        a.render (1280, 128, l, r, [&] (uint64_t) { return Transport { false, bpm, 0.0 }; }, [&] (uint64_t at, uint32_t, Events& e) {
+            if (at == 0)
+                for (const auto& [name, v] : values) a.set (e, name, v);
+        });
+        return tailChanges - before;
+    };
+    changesIn ({});
+    double tail = tailOf (a);
+    const auto moved = [&] { const double was = tail; tail = tailOf (a); return tail != was; };
+    CHECK (tail > 0.0);
+    CHECK (changesIn ({ { "Timbre", 0.3 }, { "Volume", 0.5 } }) == 0 && ! moved());
+    CHECK (changesIn ({ { "Echo Time", 3 } }) == 1 && moved());
+    CHECK (changesIn ({}, 97.0) == 1 && moved());
+    CHECK (changesIn ({}, 97.0) == 0 && ! moved());
+    CHECK (changesIn ({ { "Space Decay", 0.9 } }, 97.0) == 1 && moved());
+    CHECK (a.loadPreset ("singing-bowl"));
+    CHECK (changesIn ({}, 97.0) == 1 && moved());
+    CHECK (changesIn ({ { "Echo", 0.5 }, { "Repeats", 1.0 } }, 97.0) == 1 && moved() && tail * rate >= (double) INT32_MAX - 1.0); // endless
+    CHECK (changesIn ({ { "Echo", 0.0 }, { "Space", 0.0 } }, 97.0) == 1 && moved() && tail == 0.0);
+    // Other values while it is not active: the first block says so.
+    a.plugin->stop_processing (a.plugin);
+    a.plugin->deactivate (a.plugin);
+    {
+        Events e;
+        e.param (0, a.id ("Space"), 0.5);
+        OutEvents out;
+        a.params->flush (a.plugin, &e.in, &out.out);
+    }
+    CHECK (a.plugin->activate (a.plugin, rate, 1, 4096) && a.plugin->start_processing (a.plugin));
+    CHECK (changesIn ({}, 97.0) == 1 && moved() && tail > 0.0);
+    CHECK (tailChangesOutside == 0);
+}
+
 // Every text on the page stays inside its panel and clear of what is drawn beside it, at the longest a value gets.
 void testScreenText()
 {
@@ -3679,6 +3847,8 @@ int main (int argc, char** argv)
     run ("stopqueue", testStopQueue);
     run ("leavebounce", testLeaveBounce);
     run ("echoreset", testEchoReset);
+    run ("echogaps", testEchoGaps);
+    run ("tail", testTail);
     run ("settle", testSettle);
     run ("press", testPress);
     run ("extremes", testExtremes);

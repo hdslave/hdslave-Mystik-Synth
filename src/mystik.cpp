@@ -131,6 +131,13 @@ struct Plugin
     PadLights lights;
     PageKeys keys;
     int litPlace = -1; // the step the lights show playing [audio thread]
+    // The tail (tailGet): the rate, the song's tempo as the echo has it, and what the host was last told. tailMoved:
+    // something it is worked out from may have moved.
+    const clap_host_tail* hostTail = nullptr;
+    double rate = 48000.0;
+    std::atomic<double> tempo { 120.0 };
+    std::atomic<uint32_t> toldTail { 0 };
+    bool tailMoved = true;
 #endif
     int reportRefusals = 0; // consecutive refused-report calls; bounds askToReport (see there)
     std::atomic<uint64_t> pressedAt { 0 };
@@ -854,6 +861,33 @@ const clap_plugin_note_ports noteExtension { noteCount, noteGet };
 
 // The plug-in -------------------------------------------------------------------------------------------------
 
+#ifndef MYSTIK_SP16
+// Tail: how long Echo and Space ring after the drum, 0 with both off, endless with Repeats that never die. A host that
+// renders until the sound is over (hdslaveOS's Ring print) waits this long in silence, where the next repeat may come.
+uint32_t tailGet (const clap_plugin* plugin)
+{
+    auto& p = of (plugin);
+    const auto value = [&p] (uint32_t id) { return p.values[paramIndex (id)].load (std::memory_order_relaxed); };
+    FxKnobs k;
+    k.echo = value (ParamId::echo), k.echoTime = (int) value (ParamId::echoTime), k.repeats = value (ParamId::repeats);
+    k.space = value (ParamId::space), k.spaceDecay = value (ParamId::spaceDecay);
+    const double samples = Effects::tailSeconds (k, p.tempo.load (std::memory_order_relaxed), p.rate) * p.rate;
+    const auto told = std::isinf (samples) ? (uint32_t) INT32_MAX : (uint32_t) std::min (samples, (double) INT32_MAX - 1.0);
+    p.toldTail.store (told, std::memory_order_relaxed);
+    return told;
+}
+const clap_plugin_tail tailExtension { tailGet };
+
+// [audio thread] The host reads the tail again when it is another than it last read.
+[[gnu::noinline, gnu::cold]] void tellTail (Plugin& p)
+{
+    p.tailMoved = false;
+    const uint32_t before = p.toldTail.load (std::memory_order_relaxed);
+    if (tailGet (&p.clap) != before && p.hostTail != nullptr && p.hostTail->changed != nullptr)
+        p.hostTail->changed (p.host);
+}
+#endif
+
 bool pluginInit (const clap_plugin* plugin)
 {
     auto& p = of (plugin);
@@ -876,6 +910,7 @@ bool pluginInit (const clap_plugin* plugin)
 #else
     (void) padsJson();
     p.hostScreen = static_cast<const melodee_screen_host_t*> (screenHostOf (p.host));
+    p.hostTail = static_cast<const clap_host_tail*> (p.host->get_extension (p.host, CLAP_EXT_TAIL));
     p.lights.find (p.host);
     p.keys.find (p.host);
     lightPads (p);
@@ -918,6 +953,9 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t 
     p.nextPaint = (unsigned) (rate / 25.);
     p.panel.interval = p.nextPaint;
     clearDisplay (p);
+#else
+    p.rate = rate;
+    p.tailMoved = true;
 #endif
     p.active = true;
     return true;
@@ -1101,6 +1139,9 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
             p.engine.transport (false, 0., bpm, span);
             return;
         }
+#else
+        if (bpm != p.tempo.load (std::memory_order_relaxed))
+            p.tempo.store (bpm, std::memory_order_relaxed), p.tailMoved = true;
 #endif
         const double beats = placed ? (double) t->song_pos_beats / (double) CLAP_BEATTIME_FACTOR : p.engine.ownPosition();
         p.engine.transport (playing, beats, bpm, span);
@@ -1266,6 +1307,12 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         requestPaint (p);
 #endif
     }
+#ifndef MYSTIK_SP16
+    if (p.valuesMoved || p.tailMoved) tellTail (p);
+    // hdslaveOS puts an instrument to sleep after half a second under -100 dB with the song stopped, whatever its tail:
+    // asked to run on, a repeat after a longer gap comes in its time, not frozen in the echo until the next note.
+    if (p.engine.repeatToCome (frames) && p.host->request_process != nullptr) p.host->request_process (p.host);
+#endif
     p.valuesMoved = false;
     // Never "sleep": the sequencer must hear the next Play, which is no event. The voice and effects skip their own
     // work while silent.
@@ -1387,6 +1434,7 @@ const void* pluginExtension (const clap_plugin*, const char* id)
 #else
     // The Sample Plugin SDK's ID for the same table, for a host that knows only that one.
     if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0 || std::strcmp (id, SAMPLE_SCREEN_CLAP) == 0) return &screenExtension;
+    if (std::strcmp (id, CLAP_EXT_TAIL) == 0) return &tailExtension;
 #endif
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &stateExtension;

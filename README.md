@@ -190,6 +190,14 @@ Echo Time (1/32 to 1/2, dotted and triplets, at the song's tempo), Repeats (to 1
 clip; a 20 Hz high-pass in the loop keeps DC from building up), Absorb (14 kHz to 600 Hz in the loop), Space (the
 tank's level), Space Decay, Volume.
 
+**Echoes with the song stopped, and Ring prints (0.4.3).** hdslaveOS puts a silent instrument to sleep after half a
+second, so an Echo Time with a longer gap used to lose its repeats once the song stopped: they stood still in the echo
+until the next note. Mystik now asks to be run on while a repeat that can be heard (over -100 dB) is still to come, and
+sleeps after the last one. Repeats that run away with Volume or Echo down, unheard, don't keep it awake. It also tells
+the host how long Echo and Space can ring (`clap.tail`: none with both off, endless from about 96 % Repeats, otherwise
+an upper bound), so a Ring print waits for the next repeat instead of ending in the gap before it; the print still
+renders ten seconds of ringing at the most. Not yet run on the MPC.
+
 **Sequencer**
 
 | Name | What it does |
@@ -618,7 +626,7 @@ Built and tested in Melodee's build image (Debian bookworm, g++ 12) in the Colim
     tools/bench.sh           # instructions a block (callgrind): worst, acid, typical, stopped, a page frame
     ./build.sh fingerprint-update   # only after a change meant to change the sound
 
-- `tests/host.cpp` (1,001,530 checks): the drum map in the binary (16 pads, keys 36-51, named Step 1-16), the description, every parameter's text both ways (a step's Pitch by its note's
+- `tests/host.cpp` (1,264,174 checks): the drum map in the binary (16 pads, keys 36-51, named Step 1-16), the description, every parameter's text both ways (a step's Pitch by its note's
   name too), state (a 0.1 state keeping Human at 0, a newer version refused), presets, the gate held
   to the 292's response at seven settings, the vactrol's timing, steps to the sample (swing too), every sequencer mode,
   stop and Play again, a loop the host tells a block late sounding as one told on time in Turing, Brownian and
@@ -627,7 +635,9 @@ Built and tested in Melodee's build image (Debian bookworm, g++ 12) in the Colim
   moved back under and over a 64th note, a note and a step pad on Play's frame and on Stop's, a
   stop (or the Sequencer off) taking the sequence's queued roll
   and bounce hits while a key's flam completes, the echo at its set time after All Sound Off through the plug-in
-  (a new time sent with the panic too), a state loaded into a
+  (a new time sent with the panic too), every repeat in its time through hdslaveOS's idle gate and the drum asleep
+  after the last, or while a runaway is unheard, the reported tail (never shorter than Echo and Space measure, none with
+  both off, endless at 105 % Repeats, the host told when it changes), a state loaded into a
   sounding instance settling at once, a press interrupted letting its bend fall back and a fresh hit once it has
   rung out, or after a choke, starting unbent, the same output in blocks of 1, 37, 128 and 4096 frames,
   keys and MIDI, Hold ending with the note (a flam's, roll's or bounce's later hits do not light it again; a key

@@ -620,6 +620,9 @@ public:
         publish();
     }
 
+#ifndef MYSTIK_SP16
+    bool repeatToCome (uint32_t frames) { return fx.repeatToCome (frames, playing); }
+#endif
     uint32_t strikeCount() const { return voice.strikeCount(); }
     float light() const { return voice.lightLevel(); }
     int place() const { return shownPlace; }

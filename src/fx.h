@@ -25,10 +25,7 @@ public:
 #if defined(MYSTIK_SP16) && defined(__arm__)
         coefficientsValid = false;
 #endif
-        // The echo's line: at least 2.6 s, a power of two for a masked wrap.
-        size_t n = 1;
-        while ((double) n < 2.6 * hostRate)
-            n <<= 1;
+        const size_t n = lineLength (hostRate);
         if (echoL.size() != n)
             echoL.assign (n, 0.0f), echoR.assign (n, 0.0f); // new lines: all silence
         mask = (uint32_t) n - 1;
@@ -46,6 +43,21 @@ public:
         springHp = onePoleCoeff (2.0f * (float) M_PI * 150.0f / rate);
         springLp = onePoleCoeff (2.0f * (float) M_PI * 5500.0f / rate);
         reset();
+    }
+
+    // The echo's line: at least 2.6 s, a power of two for a masked wrap.
+    static size_t lineLength (double hostRate)
+    {
+        size_t n = 1;
+        while ((double) n < 2.6 * hostRate)
+            n <<= 1;
+        return n;
+    }
+    // An Echo Time in frames, held to what the line takes.
+    static double echoFrames (int time, double bpm, double hostRate, uint32_t lineMask)
+    {
+        const double beats = echoTimeBeats[std::max (0, std::min (time, 11))];
+        return std::min ((double) lineMask - 4.0, std::max (1.0, beats * 60.0 / std::max (1.0, bpm) * hostRate));
     }
 
     // Back to silence. It may come many times at once (Melodee's All Sound Off is sent on all 16 channels), so it costs
@@ -243,7 +255,57 @@ public:
     void silence() { reset(); delay = -2.0f; }
     // A choke: the drum stops at once, so the DC blocker's memory of it goes too (or it would thump on); echoes ring on.
     void cut() { dcIn = dcOut = 0.0f; }
-#ifdef MYSTIK_SP16
+#ifndef MYSTIK_SP16
+    // How long the effects ring at most once the drum has stopped, down to -100 dB: 0 with Echo and Space off, endless
+    // with Repeats at which a repeat may come back as loud as it was. The echo's repeats run on into Space.
+    static double tailSeconds (const FxKnobs& k, double bpm, double hostRate)
+    {
+        const auto passes = [] (double gain, double decades) { return gain > 1e-5 ? std::ceil (decades / -std::log10 (gain)) : 0.0; };
+        double seconds = 0.0;
+        if (k.echo > 0.0f)
+        {
+            // A repeat every Echo Time, each under the last by the loop's gain (its filters take more). The line holds no
+            // more than full scale, and Volume adds up to 3 dB.
+            const double gain = 1.05 * k.repeats;
+            if (gain >= 1.0)
+                return INFINITY;
+            seconds += echoFrames (k.echoTime, bpm, hostRate, (uint32_t) lineLength (hostRate) - 1) / hostRate * (1.0 + passes (gain, 5.2));
+        }
+        if (k.space > 0.0f)
+        {
+            // A pass is the longer line and its allpasses; a steady tone may have built up in the loop to 1 / (1 - gain).
+            const double gain = 0.35 + 0.57 * k.spaceDecay;
+            seconds += (0.0417 + 70.0 / hostRate) * (1.0 + passes (gain, 5.2 - std::log10 (1.0 - gain)));
+        }
+        return seconds;
+    }
+
+    // After a block of `frames`: whether a repeat that can be heard (over -100 dB, where the host's idle gate listens) is
+    // still on its way round the echo. A loop that only runs in silence (Volume or Echo down) has none. Outside the
+    // loop, and only with the song stopped (playing, the host runs the drum anyway): it looks through what the block
+    // wrote, each place of which comes back one delay later. What it has not looked at, or knew at another level or
+    // delay, counts as heard.
+    bool repeatToCome (uint32_t frames, bool playing)
+    {
+        const float level = knobs.echo * knobs.echo * volumeGain;
+        const uint32_t whole = (uint32_t) std::max (delay, echoTarget) + 2;
+        if (playing || level != heardLevel || echoTarget != heardTarget)
+        {
+            heardLevel = level, heardTarget = echoTarget, repeatDue = whole;
+            if (playing) return false;
+        }
+        else
+            repeatDue -= std::min (repeatDue, frames);
+        if (echoQuiet > mask)
+            return false;
+        float peak = 0.0f;
+        for (uint32_t i = 1, n = std::min (frames, echoWritten); i <= n; ++i)
+            peak = std::max (peak, std::max (std::fabs (echoL[(write - i) & mask]), std::fabs (echoR[(write - i) & mask])));
+        if (peak * level > 1e-5f)
+            repeatDue = whole;
+        return repeatDue > 0 && level > 1e-5f;
+    }
+#else
     bool delayPending() const
     {
         // Wait through the audible gap, including a moving, interpolated
@@ -291,8 +353,7 @@ private:
 
     void retime()
     {
-        const double beats = echoTimeBeats[std::max (0, std::min (knobs.echoTime, 11))];
-        echoTarget = (float) std::min ((double) mask - 4.0, std::max (1.0, beats * 60.0 / std::max (1.0, tempoBpm) * rate));
+        echoTarget = (float) echoFrames (knobs.echoTime, tempoBpm, rate, mask);
         if (delay == -1.0f) // a prepare's reset: the set time whole at once (a panic's -2 waits, see silence())
             delay = echoTarget;
     }
@@ -506,6 +567,10 @@ private:
     uint32_t mask = 0, write = 0, echoQuiet = 1u << 30, echoWritten = 0;
     float delay = -1, echoTarget = 1, feedback = 0, absorbCoef = 1, absorbL = 0, absorbR = 0;
     float loopHp = 0.997f, hpInL = 0, hpInR = 0, hpOutL = 0, hpOutR = 0; // the loop's 20 Hz high-pass
+#ifndef MYSTIK_SP16
+    uint32_t repeatDue = 0;                    // frames within which a repeat may still be heard, and the level
+    float heardLevel = -1, heardTarget = -1;   // and delay it was worked out at (repeatToCome)
+#endif
     // Space.
     std::vector<float> spring[2];
     int springLength[2] { 1, 1 };

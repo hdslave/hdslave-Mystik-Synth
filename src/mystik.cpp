@@ -138,6 +138,7 @@ struct Plugin
     std::atomic<double> tempo { 120.0 };
     std::atomic<uint32_t> toldTail { 0 };
     bool tailMoved = true;
+    int64_t steadyNext = -1; // the steady_time the next call has if the host leaves nothing out (-1: not known)
 #endif
     int reportRefusals = 0; // consecutive refused-report calls; bounds askToReport (see there)
     std::atomic<uint64_t> pressedAt { 0 };
@@ -956,6 +957,7 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t 
 #else
     p.rate = rate;
     p.tailMoved = true;
+    p.steadyNext = -1;
 #endif
     p.active = true;
     return true;
@@ -1074,6 +1076,10 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     p.engine.watch (visible ? &p.telemetry : nullptr);
     if (p.mainChanged.load (std::memory_order_relaxed)) applyMainChanges (p);
 #else
+    // More time gone by than the last call's frames: the host slept in between (hdslaveOS counts it; others may tell none).
+    const int64_t steady = process->steady_time;
+    if (steady > p.steadyNext && p.steadyNext >= 0) p.engine.slept();
+    p.steadyNext = steady >= 0 ? steady + frames : -1;
     // Values the main thread changed (a state, a preset, the page): looked through only when it wrote some.
     if (p.mainChanged.exchange (false, std::memory_order_acquire))
     {

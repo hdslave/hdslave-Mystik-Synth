@@ -280,6 +280,21 @@ public:
         return seconds;
     }
 
+    // The host ran nothing for a while (Engine::slept): what stood still in the echo and the tank is gone, as after a
+    // reset, but the knobs, the echo's time and Crush's clock stay as they are.
+    [[gnu::cold, gnu::noinline]] void forget()
+    {
+        echoWritten = 0, echoQuiet = 1u << 30, repeatDue = 0;
+        absorbL = absorbR = hpInL = hpInR = hpOutL = hpOutR = 0.0f;
+        if (springQuiet <= springMask)
+            for (auto& line : spring)
+                std::fill (line.begin(), line.end(), 0.0f);
+        springQuiet = 1u << 30;
+        for (int k = 0; k < 8; ++k)
+            apEven[k] = apOdd[k] = v2 { 0.0f, 0.0f };
+        hpState = lpState = v2 { 0.0f, 0.0f };
+    }
+
     // After a block of `frames`: whether a repeat that can be heard (over -100 dB, where the host's idle gate listens) is
     // still on its way round the echo. A loop that only runs in silence (Volume or Echo down) has none. Outside the
     // loop, and only with the song stopped (playing, the host runs the drum anyway): it looks through what the block

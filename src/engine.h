@@ -622,6 +622,16 @@ public:
 
 #ifndef MYSTIK_SP16
     bool repeatToCome (uint32_t frames) { return fx.repeatToCome (frames, playing); }
+    // The host ran nothing for a while (its steady_time tells): asleep with the song stopped and Volume or Echo down, or a
+    // track it left out. The echo's repeats, the tank's and the drum's own ring and the hits still queued stood still
+    // meanwhile and would come late: they are gone. A held key keeps the drum, and Open's drone starts again at once.
+    [[gnu::cold, gnu::noinline]] void slept()
+    {
+        queueSize = 0, slideHeld = false;
+        if (owner < 0)
+            voice.choke(), fx.cut(), voiceDirty = true;
+        fx.forget();
+    }
 #endif
     uint32_t strikeCount() const { return voice.strikeCount(); }
     float light() const { return voice.lightLevel(); }
@@ -1339,10 +1349,19 @@ private:
     }
 
     // Seq Mode leaves Bounce (a knob, a preset or a state): the hits its balls have still to come, up to a whole cycle's,
-    // are dropped. Their gate end stays: it ends Hold, unless a step of the new mode takes the drum first.
+    // are dropped. Their gate end (the queue's one of noClock) comes now, or Hold would go on for the rest of the cycle.
     void dropBall()
     {
         dropQueued ([] (const Queued& q) { return q.kind == Queued::hit && q.clock == ballClock; });
+        for (int i = 0; i < queueSize; ++i)
+            if (queue[i].kind == Queued::release && queue[i].clock == noClock)
+            {
+                Queued end = queue[i];
+                end.at = std::min (end.at, now);
+                for (int j = i; j > 0; --j)
+                    queue[j] = queue[j - 1];
+                queue[0] = end;
+            }
     }
 
     // --- For the screen --------------------------------------------------------------------------------------------

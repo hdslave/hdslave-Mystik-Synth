@@ -148,6 +148,7 @@ struct Instance
     const clap_plugin_preset_load* presets = nullptr;
     std::map<std::string, clap_id> ids;
     double rate = 48000.0;
+    int64_t steady = 0; // the steady_time of a render's first frame (-1: the host tells none)
 
     explicit Instance (double sampleRate = 48000.0, uint32_t maxFrames = 4096) : rate (sampleRate)
     {
@@ -228,7 +229,7 @@ struct Instance
             buffer.data32 = outs;
             buffer.channel_count = 2;
             clap_process p {};
-            p.steady_time = (int64_t) at;
+            p.steady_time = steady < 0 ? -1 : steady + (int64_t) at;
             p.frames_count = n;
             p.transport = &tr;
             p.audio_outputs = &buffer;
@@ -2958,12 +2959,13 @@ void testStopQueue()
 
 // Bounce queues a whole cycle's hits at its first clock (up to 32 s of them). Seq Mode leaving Bounce, by a knob or with a
 // patch loaded, drops those still to come; a patch loaded in Bounce keeps them, as any hit queued survives a load. The
-// ball's gate end stays, so Hold does not ring on.
+// ball's gate ends there too, so Hold does not ring on for the rest of its cycle.
 void testLeaveBounce()
 {
     const uint64_t leaveAt = 24064; // half a second into a cycle of eight: hits from there on for four seconds more
-    auto patch = [] (Instance& a, const char* mode, double hold) {
+    auto patch = [] (Instance& a, const char* mode, double hold, double source) {
         auto v = clickPatch();
+        v.push_back ({ "Source", source });
         v.push_back ({ "Rate", a.valueOf ("Rate", "1/8") });
         v.push_back ({ "Density", 0.5 }); // nine hits; and Pattern fills no rests
         v.push_back ({ "Curve", 1.0 });
@@ -2973,7 +2975,7 @@ void testLeaveBounce()
             for (int s = 1; s <= 16; ++s) v.push_back ({ "Trig " + std::to_string (s), 0.0 });
         return v;
     };
-    auto stateOf = [&] (const char* mode, double hold) {
+    auto stateOf = [&] (const char* mode, double hold, double source) {
         std::vector<uint8_t> saved;
         clap_ostream out { &saved, [] (const clap_ostream* s, const void* data, uint64_t size) -> int64_t {
             auto* bytes = static_cast<std::vector<uint8_t>*> (s->ctx);
@@ -2981,7 +2983,7 @@ void testLeaveBounce()
             return (int64_t) size;
         } };
         Instance src;
-        src.setup (patch (src, mode, hold));
+        src.setup (patch (src, mode, hold, source));
         CHECK (src.state->save (src.plugin, &out));
         return saved;
     };
@@ -2997,10 +2999,10 @@ void testLeaveBounce()
         CHECK (a.state->load (a.plugin, &in));
     };
     enum Way { stay, knob, loadRests, loadBounce };
-    auto scene = [&] (Way way, double hold) {
-        const auto saved = stateOf (way == loadBounce ? "Bounce" : "Pattern", hold);
+    auto scene = [&] (Way way, double hold, double source = 1.0) { // Source 0: a tone, which Hold sustains
+        const auto saved = stateOf (way == loadBounce ? "Bounce" : "Pattern", hold, source);
         Instance a;
-        a.setup (patch (a, "Bounce", hold));
+        a.setup (patch (a, "Bounce", hold, source));
         std::vector<float> l, r;
         a.render (48000 * 5, 128, l, r, [] (uint64_t at) { return playingFrom (0.0, 120.0, 48000.0, at); }, [&] (uint64_t at, uint32_t, Events& e) {
             if (at != leaveAt) return;
@@ -3021,7 +3023,9 @@ void testLeaveBounce()
         CHECK (std::equal (left.begin(), left.begin() + (long) leaveAt, ball.begin()));
         CHECK (peakOf (left, leaveAt + 4800) < 1e-5);
         CHECK (peakOf (scene (way, 0.6), 48000 * 9 / 2) < 1e-4); // the ball's gate end, at 95 % of its cycle (3.8 s)
+        CHECK (peakOf (scene (way, 0.6, 0.0), leaveAt + 24000) < 1e-4); // and none of the rest of it
     }
+    CHECK (rmsOf (scene (stay, 0.6, 0.0), 48000 * 3, 48000 * 7 / 2) > 1e-3); // in Bounce, Hold lasts as long as the ball
 }
 
 // After All Sound Off the echo's time is the set one from the first tap, not a glide up from nothing.
@@ -3571,6 +3575,110 @@ void testEchoGaps()
     CHECK (play (true, { { "Echo Time", 11 }, { "Repeats", 1.0 }, { "Echo", 0.0 } }, hit, 60.0, 0.0, 30.0).lastRun < 5.0);
 }
 
+// With Volume or Echo down there is no repeat to be heard, so hdslaveOS puts the drum to sleep while they are still going
+// round. Its steady_time counts the frames it did not run: what stood still meanwhile (the echo, the tank, the drum's own
+// ring) is gone when it wakes, not late. A host that tells no time (-1), or leaves none out, changes nothing.
+void testSlept()
+{
+    constexpr double rate = 44100.0;
+    constexpr uint32_t block = 128;
+    using Values = std::vector<std::pair<std::string, double>>;
+    struct Cue { double at; int key; Values values; }; // a key struck (0: none), values set
+    // Stopped. The host runs nothing between `sleeps` and `wakes` (0: it always runs), and counts that time.
+    auto play = [&] (const Values& values, const std::vector<Cue>& cues, double sleeps, double wakes, double seconds, double* right = nullptr) {
+        Instance a (rate);
+        a.setup ({ { "Sequencer", 0.0 }, { "Decay", 0.0 }, { "Ring", 0.0 }, { "Open", 0.0 }, { "Hold", 0.0 }, { "Memory", 0.0 }, { "Space", 0.0 }, { "Echo", 1.0 },
+                   { "Echo Time", 11 }, { "Repeats", 0.7 } });
+        a.setup (values);
+        std::vector<float> heard, l, r;
+        for (int64_t b = 0; b < (int64_t) (seconds * rate / block); ++b)
+        {
+            const double t = (double) (b * block) / rate, end = (double) ((b + 1) * block) / rate;
+            if (t >= sleeps && end < wakes)
+            {
+                heard.insert (heard.end(), block, 0.0f);
+                continue;
+            }
+            a.steady = b * block;
+            a.render (block, block, l, r, [&] (uint64_t) { return Transport { false, 60.0, 0.0 }; }, [&] (uint64_t, uint32_t, Events& e) {
+                for (const auto& cue : cues)
+                {
+                    if (cue.at >= t && cue.at < end)
+                    {
+                        for (const auto& [name, v] : cue.values) a.set (e, name, v);
+                        if (cue.key > 0) e.note (0, CLAP_EVENT_NOTE_ON, (int16_t) cue.key, 1.0);
+                    }
+                    if (cue.key > 0 && cue.at + 0.02 >= t && cue.at + 0.02 < end) e.note (0, CLAP_EVENT_NOTE_OFF, (int16_t) cue.key, 0.0);
+                }
+            });
+            heard.insert (heard.end(), l.begin(), l.end());
+            if (right != nullptr) *right = std::max (*right, peakOf (r));
+        }
+        return heard;
+    };
+    const auto at = [] (double seconds) { return (size_t) (seconds * rate); };
+    // Struck at 0.1 s with a repeat every 2 s; asleep from 0.9 to 5 s, when the value comes back (or the next key is struck).
+    struct Scene { const char* name; Values values; std::vector<Cue> cues; double from, to; };
+    for (const Scene& s : std::vector<Scene> {
+             { "Volume up", { { "Volume", 0.0 } }, { { 0.1, 36, {} }, { 5.0, 0, { { "Volume", 0.7 } } } }, 5.0, 12.0 },
+             { "Echo up", {}, { { 0.1, 36, {} }, { 0.3, 0, { { "Echo", 0.0 } } }, { 5.0, 0, { { "Echo", 1.0 } } } }, 5.0, 12.0 },
+             { "Volume up and a note", { { "Volume", 0.0 } }, { { 0.1, 36, {} }, { 5.0, 38, { { "Volume", 0.7 } } } }, 5.5, 6.95 },
+             { "Volume up, Space", { { "Volume", 0.0 }, { "Echo", 0.0 }, { "Space", 1.0 }, { "Space Decay", 1.0 } }, { { 0.1, 36, {} }, { 5.0, 0, { { "Volume", 0.7 } } } }, 5.0, 12.0 },
+             { "Volume up, the drum's ring", { { "Volume", 0.0 }, { "Echo", 0.0 }, { "Ring", 0.6 }, { "Decay", 0.6 }, { "Source", 1.0 } }, { { 0.1, 36, {} }, { 5.0, 0, { { "Volume", 0.7 } } } }, 5.0, 12.0 } })
+    {
+        const auto slept = play (s.values, s.cues, 0.9, 5.0, 12.0);
+        const double late = peakOf (slept, at (s.from), at (s.to));
+        CHECK (late < 1e-5);
+        if (late >= 1e-5) std::printf ("  %s: %g heard late\n", s.name, late);
+        if (s.cues.back().key > 0) CHECK (peakOf (slept, at (5.0), at (5.4)) > 0.01 && peakOf (slept, at (6.95), at (7.5)) > 0.01); // the note and its own repeat
+    }
+    // A drone (Open) is there when Volume comes up, as if it had never slept.
+    const Values drone { { "Volume", 0.0 }, { "Echo", 0.0 }, { "Open", 0.7 }, { "Source", 0.0 } };
+    const std::vector<Cue> up { { 5.0, 0, { { "Volume", 0.7 } } } };
+    const double awake = rmsOf (play (drone, up, 0.0, 0.0, 8.0), at (5.5), at (8.0)), after = rmsOf (play (drone, up, 0.9, 5.0, 8.0), at (5.5), at (8.0));
+    CHECK (awake > 1e-3 && std::fabs (20.0 * std::log10 (after / awake)) < 0.5);
+    // A key held while the host skips a while (a frozen track) still holds the drum.
+    {
+        Instance a (rate);
+        a.setup ({ { "Sequencer", 0.0 }, { "Decay", 0.0 }, { "Ring", 0.0 }, { "Open", 0.0 }, { "Hold", 0.8 }, { "Memory", 0.0 }, { "Space", 0.0 }, { "Echo", 0.0 }, { "Source", 0.0 } });
+        std::vector<float> l, r;
+        const auto run = [&] (int16_t key, uint16_t type) {
+            a.render (44100, 128, l, r, [] (uint64_t) { return stopped(); }, [&] (uint64_t f, uint32_t, Events& e) { if (f == 0 && key > 0) e.note (0, type, key, 1.0); });
+            return rmsOf (l, 22050, 44100);
+        };
+        run (36, CLAP_EVENT_NOTE_ON);
+        a.steady = 44100;
+        const double before = run (0, 0);
+        a.steady = 44100 * 20;
+        const double held = run (0, 0);
+        CHECK (before > 1e-3 && std::fabs (20.0 * std::log10 (held / before)) < 0.5);
+        a.steady += 44100;
+        run (36, CLAP_EVENT_NOTE_OFF);
+        a.steady += 44100;
+        CHECK (run (0, 0) < 1e-4);
+    }
+    // No time left out, none told, or one that stands still or starts again: the same sound to the bit, whatever the blocks.
+    const auto song = [&] (int64_t from, uint32_t calls, uint32_t size) {
+        Instance a (rate);
+        a.setup ({ { "Echo", 0.6 }, { "Repeats", 0.7 }, { "Space", 0.5 }, { "Density", 0.6 } });
+        std::vector<float> all, l, r;
+        for (uint32_t c = 0; c < calls; ++c)
+        {
+            if (from >= 0) a.steady = from + (int64_t) c * (88200 / calls);
+            else a.steady = from == -1 ? -1 : 0;
+            a.render (88200 / calls, size, l, r, [&] (uint64_t f) { return playingFrom ((double) (c * (88200 / calls)) * 2.0 / rate, 120.0, rate, f); });
+            all.insert (all.end(), l.begin(), l.end());
+        }
+        return all;
+    };
+    const auto plain = song (0, 1, 128);
+    CHECK (peakOf (plain) > 0.01);
+    CHECK (song (int64_t (1) << 40, 1, 128) == plain);
+    CHECK (song (1000, 90, 7) == plain);
+    CHECK (song (-1, 90, 128) == plain);
+    CHECK (song (-2, 90, 128) == plain);
+}
+
 // clap.tail: as long as Echo and Space ring after the drum, down to -100 dB, and not much longer; 0 with both off,
 // endless at 105 % Repeats; and the host told, from the audio thread, when it changes.
 void testTail()
@@ -3848,6 +3956,7 @@ int main (int argc, char** argv)
     run ("leavebounce", testLeaveBounce);
     run ("echoreset", testEchoReset);
     run ("echogaps", testEchoGaps);
+    run ("slept", testSlept);
     run ("tail", testTail);
     run ("settle", testSettle);
     run ("press", testPress);

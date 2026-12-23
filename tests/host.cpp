@@ -3656,6 +3656,16 @@ void testSlept()
     const double rung = rmsOf (play (memory, twice, 0.0, 0.0, 8.0), at (5.5), at (6.5)), rests = rmsOf (play (memory, twice, 3.3, 5.0, 8.0), at (5.5), at (6.5));
     CHECK (rung > 1e-3 && std::fabs (20.0 * std::log10 (rests / rung)) < 0.5);
     if (std::fabs (20.0 * std::log10 (rests / rung)) >= 0.5) std::printf ("  Memory over a sleep: %.2f dB from a drum always run\n", 20.0 * std::log10 (rests / rung));
+    // Accents running charge the capacitor, and each hits harder; it drains over a sleep, so the next one after it is as
+    // hard as the first of all.
+    const Values accents { { "Echo", 0.0 }, { "Accent", 1.0 }, { "Source", 0.0 }, { "Decay", 0.3 }, { "Human", 0.0 }, { "Drift", 0.0 }, { "FM Index", 0.0 } };
+    const auto struck = [&] (const std::vector<Cue>& cues, double sleeps, double from) { return rmsOf (play (accents, cues, sleeps, 5.0, 5.5), at (from), at (from + 0.3)); };
+    const std::vector<Cue> running { { 0.1, 48, {} }, { 0.2, 48, {} }, { 0.3, 48, {} }, { 0.4, 48, {} }, { 0.5, 48, {} }, { 5.1, 48, {} } };
+    const double first = struck ({ { 0.1, 48, {} } }, 9.0, 0.1), last = struck (running, 9.0, 0.5), woken = struck (running, 0.55, 5.1);
+    const auto apart = [] (double x, double y) { return 20.0 * std::log10 (x / y); };
+    CHECK (first > 1e-3 && apart (last, first) > 0.5);
+    CHECK (std::fabs (apart (woken, first)) < 0.1);
+    if (std::fabs (apart (woken, first)) >= 0.1) std::printf ("  an accent after a sleep: %.2f dB from the first of all (%.2f running)\n", apart (woken, first), apart (last, first));
     // The song plays on while the host leaves the track out from a rest for four steps to a hit, each 1,280 frames in: that
     // hit's time is past, and the place is no loop's wrap told late, whose step would be played now.
     {

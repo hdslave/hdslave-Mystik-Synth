@@ -78,6 +78,13 @@ struct Plugin
     float bend = 0.0f, mod = 0.0f; // MIDI pitch bend (semitones) and mod wheel
     uint32_t shownStrikes = 0;
     int shownPlace = -2;
+    // The tail (tailGet): the rate, the song's tempo as the echo has it, and what the host was last told. tailMoved:
+    // something it is worked out from may have moved.
+    const clap_host_tail* hostTail = nullptr;
+    double rate = 48000.0;
+    std::atomic<double> tempo { 120.0 };
+    std::atomic<uint32_t> toldTail { 0 };
+    bool tailMoved = true;
 };
 
 Plugin& of (const clap_plugin* p) { return *static_cast<Plugin*> (p->plugin_data); }
@@ -140,15 +147,26 @@ void askToReport (const Plugin& p)
 }
 
 // The values the page set, told to the host (its copy, its automation and its knobs follow). Retried if the queue is
-// full.
-void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
+// full. `in`: this block's events, told before they are applied. A value among them (automation, a knob of the host's) is
+// the later one and stands here: the page's own, told after it, would leave the host with the older of the two.
+void tellHost (Plugin& p, const clap_output_events* out, uint32_t time, const clap_input_events* in)
 {
     if (out == nullptr || ! p.outgoing.any())
         return;
+    uint64_t theirs[RowBits::words] {};
+    for (uint32_t i = 0, count = in != nullptr ? in->size (in) : 0; i < count; ++i)
+    {
+        const auto* e = in->get (in, i);
+        if (e->space_id != CLAP_CORE_EVENT_SPACE_ID || e->type != CLAP_EVENT_PARAM_VALUE)
+            continue;
+        const int row = paramIndex (reinterpret_cast<const clap_event_param_value*> (e)->param_id);
+        if (row >= 0)
+            theirs[row >> 6] |= uint64_t (1) << (row & 63);
+    }
     bool refused = false;
     for (int w = 0; w < RowBits::words; ++w)
     {
-        uint64_t rows = p.outgoing.word[w].exchange (0, std::memory_order_acquire);
+        uint64_t rows = p.outgoing.word[w].exchange (0, std::memory_order_acquire) & ~theirs[w];
         while (rows != 0)
         {
             const uint32_t row = (uint32_t) (w * 64 + __builtin_ctzll (rows));
@@ -398,7 +416,7 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
             changed = true;
         }
     }
-    tellHost (p, out, 0);
+    tellHost (p, out, 0, nullptr); // after the flush's own values: each at its value now
     tellReports (p, out, 0, false);
     if (changed)
         requestPaint (p);
@@ -556,6 +574,31 @@ const clap_plugin_note_ports noteExtension { noteCount, noteGet };
 
 // The plug-in -------------------------------------------------------------------------------------------------
 
+// Tail: how long Echo and Space ring after the drum, 0 with both off, endless with Repeats that never die. A host that
+// renders to a file goes on this long after the last note.
+uint32_t tailGet (const clap_plugin* plugin)
+{
+    auto& p = of (plugin);
+    const auto value = [&p] (uint32_t id) { return p.values[paramIndex (id)].load (std::memory_order_relaxed); };
+    FxKnobs k;
+    k.echo = value (ParamId::echo), k.echoTime = (int) value (ParamId::echoTime), k.repeats = value (ParamId::repeats);
+    k.space = value (ParamId::space), k.spaceDecay = value (ParamId::spaceDecay);
+    const double samples = Effects::tailSeconds (k, p.tempo.load (std::memory_order_relaxed), p.rate) * p.rate;
+    const auto told = std::isinf (samples) ? (uint32_t) INT32_MAX : (uint32_t) std::min (samples, (double) INT32_MAX - 1.0);
+    p.toldTail.store (told, std::memory_order_relaxed);
+    return told;
+}
+const clap_plugin_tail tailExtension { tailGet };
+
+// [audio thread] The host reads the tail again when it is another than it last read.
+[[gnu::noinline, gnu::cold]] void tellTail (Plugin& p)
+{
+    p.tailMoved = false;
+    const uint32_t before = p.toldTail.load (std::memory_order_relaxed);
+    if (tailGet (&p.clap) != before && p.hostTail != nullptr && p.hostTail->changed != nullptr)
+        p.hostTail->changed (p.host);
+}
+
 bool pluginInit (const clap_plugin* plugin)
 {
     auto& p = of (plugin);
@@ -567,6 +610,7 @@ bool pluginInit (const clap_plugin* plugin)
     }
     p.hostParams = static_cast<const clap_host_params*> (p.host->get_extension (p.host, CLAP_EXT_PARAMS));
     p.hostScreen = static_cast<const melodee_screen_host_t*> (p.host->get_extension (p.host, MELODEE_SCREEN_CLAP_HOST));
+    p.hostTail = static_cast<const clap_host_tail*> (p.host->get_extension (p.host, CLAP_EXT_TAIL));
     return true;
 }
 
@@ -583,6 +627,8 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t 
     if (! (rate >= 8000.0 && rate <= 384000.0))
         return false;
     p.engine.prepare (rate, maxFrames);
+    p.rate = rate;
+    p.tailMoved = true;
     p.active = true;
     return true;
 }
@@ -646,7 +692,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
             if (v != p.applied[i] && paramTable[i].kind != Kind::button)
                 p.applied[i] = v, p.engine.set (paramTable[i].id, v), p.valuesMoved = true;
         }
-    tellHost (p, process->out_events, 0);
+    tellHost (p, process->out_events, 0, process->in_events);
     tellReports (p, process->out_events, 0, true); // kept releases first, before this block's own presses
 
     // Events at the block's first frame, in their order of meaning: settings first (a setting sent with Play is in
@@ -678,6 +724,8 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         const bool tempo = (t->flags & CLAP_TRANSPORT_HAS_TEMPO) && std::isfinite (t->tempo) && t->tempo > 0.0;
         const double bpm = tempo ? std::min (std::max (t->tempo, 1.0), 1000.0) : 120.0;
         const double beats = placed ? (double) t->song_pos_beats / (double) CLAP_BEATTIME_FACTOR : p.engine.ownPosition();
+        if (bpm != p.tempo.load (std::memory_order_relaxed))
+            p.tempo.store (bpm, std::memory_order_relaxed), p.tailMoved = true;
         p.engine.transport (playing, beats, bpm, frames);
     }
     else
@@ -731,6 +779,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         p.shownStrikes = strikes, p.shownPlace = place;
         requestPaint (p);
     }
+    if (p.valuesMoved || p.tailMoved) tellTail (p);
     p.valuesMoved = false;
     // Never "sleep": the sequencer must hear the next Play, which is no event. The voice and effects skip their own
     // work while silent.
@@ -843,6 +892,7 @@ const void* pluginExtension (const clap_plugin*, const char* id)
     if (std::strcmp (id, CLAP_EXT_HDSLAVE_TILES) == 0) return &tilesExtension;
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &stateExtension;
+    if (std::strcmp (id, CLAP_EXT_TAIL) == 0) return &tailExtension;
     if (std::strcmp (id, CLAP_EXT_AUDIO_PORTS) == 0) return &audioExtension;
     if (std::strcmp (id, CLAP_EXT_NOTE_PORTS) == 0) return &noteExtension;
     if (std::strcmp (id, CLAP_EXT_PRESET_LOAD) == 0 || std::strcmp (id, CLAP_EXT_PRESET_LOAD_COMPAT) == 0) return &presetExtension;

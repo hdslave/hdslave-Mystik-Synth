@@ -47,6 +47,7 @@ struct StrictHostCtx
     int stateDirtyCalls = 0;
     int callbackRequests = 0;
     int processRequests = 0;
+    int tailChanges = 0;
     clap_id openGesture = CLAP_INVALID_ID;
     uint32_t lastOutTime = 0;
     int bareParamValues = 0;
@@ -112,6 +113,13 @@ void CLAP_ABI hStateDirty (const clap_host_t* h)
 }
 const clap_host_state_t kHostState { hStateDirty };
 
+void CLAP_ABI hTailChanged (const clap_host_t* h)
+{
+    checkHostPtr (h, "host_tail.changed");
+    ++static_cast<StrictHostCtx*> (h->host_data)->tailChanges;
+}
+const clap_host_tail_t kHostTail { hTailChanged };
+
 const void* CLAP_ABI hostGetExtension (const clap_host_t* h, const char* id)
 {
     checkHostPtr (h, "host.get_extension");
@@ -119,6 +127,7 @@ const void* CLAP_ABI hostGetExtension (const clap_host_t* h, const char* id)
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &kHostParams;
     if (std::strcmp (id, CLAP_EXT_PRESET_LOAD) == 0 || std::strcmp (id, CLAP_EXT_PRESET_LOAD_COMPAT) == 0) return &kHostPresetLoad;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &kHostState;
+    if (std::strcmp (id, CLAP_EXT_TAIL) == 0) return &kHostTail;
     return nullptr;
 }
 void CLAP_ABI hostRequestRestart (const clap_host_t* h) { checkHostPtr (h, "host.request_restart"); }
@@ -381,6 +390,30 @@ struct ReportInstance
     }
 };
 
+// The bundle hands on the inner plug-in's tail (hold_test checks how long it is), and its change to the real host.
+bool testTail (const clap_plugin_factory_t* factory, const char* pluginId)
+{
+    ReportInstance a (factory, pluginId);
+    const auto* tail = a.ok() ? static_cast<const clap_plugin_tail_t*> (a.plug->get_extension (a.plug, CLAP_EXT_TAIL)) : nullptr;
+    if (!tail)
+    {
+        std::fprintf (stderr, "FAIL: no clap.tail\n");
+        return false;
+    }
+    ReportOut out;
+    a.block (&out);
+    const uint32_t before = tail->get (a.plug);
+    const int told = a.ctx.tailChanges;
+    ParamEvents off;
+    off.add (0, a.id ("Echo"), 0.0);
+    off.add (0, a.id ("Space"), 0.0);
+    a.block (off, &out);
+    const bool ok = before > 0 && tail->get (a.plug) == 0 && a.ctx.tailChanges == told + 1;
+    if (ok) std::printf ("PASS  tail (%u frames, told when it changes)\n", before);
+    else std::fprintf (stderr, "FAIL: tail %u, then %u, told %d times\n", before, tail->get (a.plug), a.ctx.tailChanges - told);
+    return ok;
+}
+
 bool testReports (const clap_plugin_factory_t* factory, const char* pluginId)
 {
     int failed = 0;
@@ -636,6 +669,8 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
         std::fprintf (stderr, "FAIL: %s: the state-load checks above failed\n", desc->id);
         return false;
     }
+    if (!testTail (factory, desc->id))
+        return false;
     if (!testReports (factory, desc->id))
         return false;
     StrictHostCtx ctx {};

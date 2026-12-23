@@ -128,6 +128,7 @@ struct DesktopPlugin
     const clap_host_state_t* hostState = nullptr;
     const clap_host_log_t* hostLog = nullptr;
     const clap_host_thread_check_t* hostThreadCheck = nullptr;
+    const clap_host_tail_t* hostTail = nullptr;
     bool hostExtsResolved = false;
     void resolveHostExtensions();
 

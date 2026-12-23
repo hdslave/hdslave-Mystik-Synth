@@ -233,6 +233,13 @@ bool CLAP_ABI tIsAudioThread (const clap_host_t* h)
 }
 const clap_host_thread_check_t kProxyHostThreadCheck { tIsMainThread, tIsAudioThread };
 
+void CLAP_ABI tTailChanged (const clap_host_t* h)
+{
+    auto* dp = fromHost (h);
+    if (dp && dp->hostTail && dp->hostTail->changed) dp->hostTail->changed (dp->realHost);
+}
+const clap_host_tail_t kProxyHostTail { tTailChanged };
+
 const void* CLAP_ABI proxyGetExtension (const clap_host_t* host, const char* extensionId)
 {
     auto* dp = fromHost (host);
@@ -243,6 +250,7 @@ const void* CLAP_ABI proxyGetExtension (const clap_host_t* host, const char* ext
     if (std::strcmp (extensionId, CLAP_EXT_PRESET_LOAD) == 0 || std::strcmp (extensionId, CLAP_EXT_PRESET_LOAD_COMPAT) == 0)
         return dp->hostPresetLoad ? &kProxyHostPresetLoad : nullptr;
     if (std::strcmp (extensionId, CLAP_EXT_STATE) == 0) return dp->hostState ? &kProxyHostState : nullptr;
+    if (std::strcmp (extensionId, CLAP_EXT_TAIL) == 0) return dp->hostTail ? &kProxyHostTail : nullptr;
     if (std::strcmp (extensionId, CLAP_EXT_LOG) == 0) return dp->hostLog ? &kProxyHostLog : nullptr;
     if (std::strcmp (extensionId, CLAP_EXT_THREAD_CHECK) == 0) return dp->hostThreadCheck ? &kProxyHostThreadCheck : nullptr;
     return nullptr; // anything else: not offered (never the real host's vtable)
@@ -776,6 +784,15 @@ bool CLAP_ABI wrapNoteNameGet (const clap_plugin_t* p, uint32_t idx, clap_note_n
 
 const clap_plugin_note_name_t kWrapNoteNameExt { wrapNoteNameCount, wrapNoteNameGet };
 
+uint32_t CLAP_ABI wrapTailGet (const clap_plugin_t* p)
+{
+    auto& dp = of (p);
+    const auto* ext = static_cast<const clap_plugin_tail_t*> (dp.inner->get_extension (dp.inner, CLAP_EXT_TAIL));
+    return ext ? ext->get (dp.inner) : 0;
+}
+
+const clap_plugin_tail_t kWrapTailExt { wrapTailGet };
+
 // 5. CLAP_EXT_GUI (macOS Cocoa / Windows Win32 expanded high-res control panel)
 bool CLAP_ABI guiIsApiSupported (const clap_plugin_t*, const char* api, bool isFloating)
 {
@@ -1103,6 +1120,12 @@ const void* CLAP_ABI wrapGetExtension (const clap_plugin_t* p, const char* id)
             return &kWrapNotePortsExt;
         return nullptr;
     }
+    if (std::strcmp (id, CLAP_EXT_TAIL) == 0)
+    {
+        if (dp.inner && dp.inner->get_extension (dp.inner, CLAP_EXT_TAIL))
+            return &kWrapTailExt;
+        return nullptr;
+    }
     if (std::strcmp (id, CLAP_EXT_NOTE_NAME) == 0)
     {
         if (dp.inner && dp.inner->get_extension (dp.inner, CLAP_EXT_NOTE_NAME))
@@ -1258,6 +1281,7 @@ void DesktopPlugin::resolveHostExtensions()
     if (!hostPresetLoad)
         hostPresetLoad = static_cast<const clap_host_preset_load_t*> (realHost->get_extension (realHost, CLAP_EXT_PRESET_LOAD_COMPAT));
     hostState = static_cast<const clap_host_state_t*> (realHost->get_extension (realHost, CLAP_EXT_STATE));
+    hostTail = static_cast<const clap_host_tail_t*> (realHost->get_extension (realHost, CLAP_EXT_TAIL));
     hostLog = static_cast<const clap_host_log_t*> (realHost->get_extension (realHost, CLAP_EXT_LOG));
     hostThreadCheck = static_cast<const clap_host_thread_check_t*> (realHost->get_extension (realHost, CLAP_EXT_THREAD_CHECK));
 }

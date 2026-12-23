@@ -109,6 +109,8 @@ public:
     {
         if (id >= ParamId::count || knob[id] == v)
             return;
+        if (id == ParamId::seqMode && mode() == SeqMode::bounce)
+            dropBall();
         knob[id] = v;
         if (id <= ParamId::glide || id == ParamId::human)
             voiceDirty = true;
@@ -777,7 +779,7 @@ private:
             if (j == 0)
                 voice.strike (h);
             else
-                enqueue (now + (uint64_t) std::max (1.0, at + jitter), Queued::hit, h, noClock, true);
+                enqueue (now + (uint64_t) std::max (1.0, at + jitter), Queued::hit, h, ballClock, true);
             at += gap, gap *= r;
         }
         enqueue (now + (uint64_t) std::max (1.0, 0.95 * cycle), Queued::release, Hit {}, noClock);
@@ -881,6 +883,21 @@ private:
                 --queueSize, --i;
             }
     }
+    // Seq Mode leaves Bounce (a knob, a preset or a state): the hits its balls have still to come, up to a whole cycle's,
+    // are dropped. Their gate end (the queue's one of noClock) comes now, or Hold would go on for the rest of the cycle.
+    void dropBall()
+    {
+        dropQueued ([] (const Queued& q) { return q.kind == Queued::hit && q.clock == ballClock; });
+        for (int i = 0; i < queueSize; ++i)
+            if (queue[i].kind == Queued::release && queue[i].clock == noClock)
+            {
+                Queued end = queue[i];
+                end.at = std::min (end.at, now);
+                for (int j = i; j > 0; --j)
+                    queue[j] = queue[j - 1];
+                queue[0] = end;
+            }
+    }
 
     // --- For the screen --------------------------------------------------------------------------------------------
     void publishScope (const float* out, uint32_t n)
@@ -964,7 +981,8 @@ private:
     // (auditionClock).
     static constexpr int64_t noClock = std::numeric_limits<int64_t>::min();
     static constexpr int64_t auditionClock = noClock + 2;
-    static bool isStep (int64_t k) { return k > auditionClock; }
+    static constexpr int64_t ballClock = noClock + 3; // a ball's hits
+    static bool isStep (int64_t k) { return k > ballClock; }
     // Whose flam or roll strikeWithStroke queues the further hits of: the page's audition's (auditionClock), a key's
     // or a step's (noClock). A step that plays drops the audition's.
     int64_t liveMark = noClock;

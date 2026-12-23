@@ -3,8 +3,11 @@
 // holds the Hold rules the MPC build's tests/host.cpp holds for the same code: Hold follows the key that struck the
 // drum last, a step's Hold is not cut by an older strike's gate end, a gate end is never lost, Stop takes the
 // sequence's queued hits, a block's first-frame notes and presses come after its transport, a pre-roll's steps have
-// their gate ends, and a late wrap's step plays as told on time.
+// their gate ends, and a late wrap's step plays as told on time. And of what the MPC build fixed since, the parts this copy
+// shares: leaving Bounce ends its ball, a value the host sends stands over the page's older one, the page's text stays in
+// its place, and clap.tail tells how long Echo and Space ring.
 //   hold_test
+#include "../src/engine.h"
 #include "melodee_screen.h"
 
 #include <clap/clap.h>
@@ -26,10 +29,12 @@ namespace
 int failures = 0, checks = 0;
 #define CHECK(c) do { ++checks; if (! (c)) { ++failures; std::printf ("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
 
+int tailChanges = 0;
+const clap_host_tail hostTail { [] (const clap_host*) { ++tailChanges; } };
 const clap_host host {
     CLAP_VERSION, nullptr, "Mystik hold test", "tests", "", "1",
-    [] (const clap_host*, const char*) -> const void* { return nullptr; }, [] (const clap_host*) {}, [] (const clap_host*) {},
-    [] (const clap_host*) {},
+    [] (const clap_host*, const char* id) -> const void* { return std::strcmp (id, CLAP_EXT_TAIL) == 0 ? &hostTail : nullptr; },
+    [] (const clap_host*) {}, [] (const clap_host*) {}, [] (const clap_host*) {},
 };
 const clap_plugin_factory* factory = nullptr;
 
@@ -656,6 +661,203 @@ void testPageReportRetry()
     }
 }
 
+// Bounce queues a whole cycle's hits at its first clock (up to 32 s of them). Seq Mode leaving Bounce, by the knob or with
+// a patch loaded, ends the ball there: the hits still to come are dropped, and Hold does not go on for the rest of its cycle.
+void testLeaveBounce()
+{
+    using Values = std::vector<std::pair<std::string, double>>;
+    auto patch = [] (Instance& a, const char* mode, double source) {
+        dry (a, 1.0); // every step rests: Bounce strikes them all the same
+        Values v { { "Source", source }, { "Rate", a.valueOf ("Rate", "1/8") }, { "Curve", 1.0 }, { "Bend", 0.0 }, { "Drift", 0.0 },
+                   { "Hold", source > 0.0 ? 0.0 : 0.6 }, { "Seq Mode", a.valueOf ("Seq Mode", mode) } };
+        a.setup (v);
+    };
+    for (const double source : { 1.0, 0.0 }) // the skin's hits; a tone, which Hold sustains
+    {
+        Instance stay;
+        patch (stay, "Bounce", source);
+        const auto ball = stay.run (48000 * 5, {}, looping (1000.0));
+        CHECK (peakOf (ball, 48000, 48000 * 7 / 2) > 1e-3);
+        for (const bool load : { false, true })
+        {
+            Instance a, b;
+            patch (a, "Bounce", source);
+            patch (b, "Pattern", source);
+            std::vector<uint8_t> saved;
+            clap_ostream out { &saved, [] (const clap_ostream* s, const void* data, uint64_t size) -> int64_t {
+                auto* bytes = static_cast<std::vector<uint8_t>*> (s->ctx);
+                bytes->insert (bytes->end(), (const uint8_t*) data, (const uint8_t*) data + size);
+                return (int64_t) size;
+            } };
+            const auto* state = static_cast<const clap_plugin_state*> (a.plugin->get_extension (a.plugin, CLAP_EXT_STATE));
+            CHECK (state != nullptr && state->save (b.plugin, &out));
+            std::vector<Event> leave;
+            if (! load) leave.push_back ({ 24064, Event::param, 0, a.valueOf ("Seq Mode", "Pattern"), "Seq Mode" });
+            const auto left = a.run (48000 * 5, leave, [&] (uint64_t at) {
+                if (load && at == 24064)
+                {
+                    struct Reader { const std::vector<uint8_t>* data; size_t at; } reader { &saved, 0 };
+                    clap_istream in { &reader, [] (const clap_istream* s, void* data, uint64_t size) -> int64_t {
+                        auto* r = static_cast<Reader*> (s->ctx);
+                        const size_t n = std::min<size_t> ((size_t) size, r->data->size() - r->at);
+                        std::memcpy (data, r->data->data() + r->at, n);
+                        r->at += n;
+                        return (int64_t) n;
+                    } };
+                    CHECK (state->load (a.plugin, &in));
+                }
+                return looping (1000.0) (at);
+            });
+            CHECK (std::equal (left.begin(), left.begin() + 24064, ball.begin()));
+            CHECK (peakOf (left, 24064 + 24000) < 1e-4);
+        }
+    }
+}
+
+// A value the host sends (a pot, automation) in the block that would tell it the page's own older value of the same
+// parameter: the host's stands, in the plug-in and in the host's copy.
+void testHostValueStands()
+{
+    Instance a;
+    const clap_id seqOn = a.id ("Sequencer");
+    const melodee_screen_input_t push { MELODEE_SCREEN_PUSH, 0, 0 };
+    CHECK (a.screen->input (a.plugin, &push)); // PLAY's orb: the Sequencer off
+    double v = -1.0;
+    CHECK (a.params->get_value (a.plugin, seqOn, &v) && v == 0.0);
+    struct Copy { clap_id id; double value; } copy { seqOn, 1.0 }; // what the host sends, then what it is told
+    clap_output_events out { &copy, [] (const clap_output_events* l, const clap_event_header* h) {
+        const auto* e = reinterpret_cast<const clap_event_param_value*> (h);
+        auto* c = static_cast<Copy*> (l->ctx);
+        if (h->type == CLAP_EVENT_PARAM_VALUE && e->param_id == c->id) c->value = e->value;
+        return true;
+    } };
+    clap_event_param_value theirs { { sizeof (theirs), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0 }, seqOn, nullptr, -1, -1, -1, -1, 1.0 };
+    clap_input_events in { &theirs, [] (const clap_input_events* l) { return l->ctx != nullptr ? 1u : 0u; },
+                           [] (const clap_input_events* l, uint32_t) { return &static_cast<const clap_event_param_value*> (l->ctx)->header; } };
+    for (int call = 0; call < 2; ++call)
+    {
+        float l[128] {}, r[128] {};
+        float* outs[2] = { l, r };
+        clap_audio_buffer buffer {};
+        buffer.data32 = outs, buffer.channel_count = 2;
+        clap_process p {};
+        p.frames_count = 128;
+        p.audio_outputs = &buffer, p.audio_outputs_count = 1;
+        p.in_events = &in, p.out_events = &out;
+        CHECK (a.plugin->process (a.plugin, &p) != CLAP_PROCESS_ERROR);
+        in.ctx = nullptr;
+    }
+    CHECK (a.params->get_value (a.plugin, seqOn, &v) && v == 1.0);
+    CHECK (copy.value == 1.0);
+}
+
+// The page's text stays inside its panel and clear of what is drawn beside it, at the longest a value gets (the MPC
+// build's test, on the pictures this copy draws the same).
+void testScreenText()
+{
+    Instance a;
+    using Pixels = std::vector<uint32_t>;
+    uint64_t now = 1000;
+    auto page = [&] (int turns) { const melodee_screen_input_t e { MELODEE_SCREEN_STEP, 1, 0 }; for (int k = 0; k < turns; ++k) CHECK (a.screen->input (a.plugin, &e)); };
+    auto draw = [&] (const std::vector<std::pair<std::string, double>>& values) {
+        a.setup (values);
+        Pixels pixels (MELODEE_SCREEN_WIDTH * MELODEE_SCREEN_PAGE_HEIGHT, 0);
+        melodee_screen_frame_t f {};
+        f.pixels = pixels.data(), f.area = MELODEE_SCREEN_PAGE, f.redraw_all = 1, f.time_ms = now += 100;
+        f.width = f.stride = MELODEE_SCREEN_WIDTH, f.height = MELODEE_SCREEN_PAGE_HEIGHT;
+        CHECK (a.screen->draw (a.plugin, &f));
+        return pixels;
+    };
+    struct Area { int x, y, w, h; };
+    auto each = [] (const Area& r, auto test) {
+        for (int y = r.y; y < r.y + r.h; ++y)
+            for (int x = r.x; x < r.x + r.w; ++x)
+                if (! test ((size_t) (y * MELODEE_SCREEN_WIDTH + x))) return false;
+        return true;
+    };
+    auto same = [&] (const Pixels& p, const Pixels& q, const Area& r) { return each (r, [&] (size_t i) { return p[i] == q[i]; }); };
+
+    bool inside = true; // PLAY: Scale and Tune end inside the panel (its last column is 317)
+    for (int scale = 0; scale < 12; ++scale)
+        for (int k = 0; k <= 20; ++k)
+        {
+            const auto p = draw ({ { "Scale", scale }, { "Tune", -36.0 + 3.6 * k } });
+            inside &= each ({ 318, 132, 2, 16 }, [&] (size_t i) { return p[i] == p[318]; });
+        }
+    CHECK (inside);
+    page (3);
+    bool clear = true; // OSC: the wave leaves its title, the ratio and the values under it as a plain wave does
+    const auto sine = draw ({ { "Timbre", 0.0 }, { "FM Index", 0.0 }, { "Symmetry", 0.0 }, { "Bloom", 0.0 }, { "FM Ratio", 14 } });
+    for (double symmetry : { -1.0, -0.3, 0.6 })
+        for (double timbre : { 0.3, 1.0 })
+        {
+            const auto p = draw ({ { "Symmetry", symmetry }, { "Timbre", timbre }, { "FM Index", 0.5 } });
+            clear &= same (p, sine, { 188, 29, 128, 20 }) && same (p, sine, { 188, 126, 60, 40 });
+        }
+    CHECK (clear);
+    page (1);
+    const auto combo = draw ({ { "Gate Mode", 0.5 } });
+    const uint32_t violet = combo[30 * MELODEE_SCREEN_WIDTH + 189];
+    bool label = true; // GATE: every Gate Mode's text is clear of the picture's label (its violet tab as "Combo" leaves it)
+    for (int k = 0; k <= 100; ++k)
+    {
+        const auto p = draw ({ { "Gate Mode", k / 100.0 } });
+        label &= each ({ 188, 29, 128, 15 }, [&] (size_t i) { return combo[i] != violet || p[i] == violet; });
+    }
+    CHECK (label);
+    page (1);
+    bool over = true; // FX: Echo Time stands over the echo's taps, however loud they stay
+    for (int time = 0; time < 12; ++time)
+        over &= same (draw ({ { "Echo Time", time }, { "Repeats", 0.0 } }), draw ({ { "Repeats", 1.0 } }), { 270, 118, 46, 12 });
+    CHECK (over);
+    page (1);
+    bool strokes = true; // MODE: a rhythm's name covers none of its strokes (a disc each on the ring)
+    for (int rhythm = 0; rhythm < mystik::rhythmCount; ++rhythm)
+    {
+        const auto p = draw ({ { "Seq Mode", a.valueOf ("Seq Mode", "Rhythm") }, { "Rhythm", rhythm } });
+        const uint32_t field = p[(26 + 74 + 55) * MELODEE_SCREEN_WIDTH + 188 + 64]; // under the ring
+        for (int i = 0, len = mystik::rhythmLength (rhythm); i < len; ++i)
+        {
+            const double turn = 2.0 * M_PI * i / len - M_PI / 2.0;
+            const int x = 252 + (int) std::lround (42.0 * std::cos (turn)), y = 100 + (int) std::lround (42.0 * std::sin (turn));
+            if (mystik::rhythmStroke (rhythm, i) >= 0)
+                strokes &= each ({ x - 4, y - 3, 9, 7 }, [&] (size_t k) { return p[k] != field; });
+        }
+    }
+    CHECK (strokes);
+}
+
+// clap.tail, which a host reads to know how long to go on when it renders to a file: as long as Echo and Space ring after
+// the drum, down to -100 dB, 0 with both off, endless at 105 % Repeats; and the host told when it changes.
+void testTail()
+{
+    Instance a;
+    const auto* tail = static_cast<const clap_plugin_tail*> (a.plugin->get_extension (a.plugin, CLAP_EXT_TAIL));
+    CHECK (tail != nullptr);
+    if (tail == nullptr)
+        return;
+    const auto told = [&] (const std::vector<std::pair<std::string, double>>& values) {
+        const int before = tailChanges;
+        const uint32_t was = tail->get (a.plugin);
+        a.setup (values);
+        CHECK ((tailChanges != before) == (tail->get (a.plugin) != was));
+        return tail->get (a.plugin);
+    };
+    dry (a, 0.0); // Echo and Space off
+    CHECK (told ({ { "Open", 0.0 }, { "Hold", 0.0 } }) == 0);
+    CHECK (told ({ { "Echo", 0.5 }, { "Repeats", 1.0 } }) >= (uint32_t) INT32_MAX);
+    CHECK (told ({ { "Timbre", 0.3 } }) >= (uint32_t) INT32_MAX);
+    for (const bool space : { false, true })
+    {
+        const uint32_t frames = told ({ { "Echo", space ? 0.0 : 1.0 }, { "Repeats", 0.5 }, { "Echo Time", 8 }, { "Space", space ? 1.0 : 0.0 }, { "Space Decay", 0.5 } });
+        const auto out = a.run (48000 * 12, { keyOn (0, 60), keyOff (600, 60) }, stoppedAll());
+        size_t last = 0;
+        for (size_t i = 0; i < out.size(); ++i)
+            if (std::fabs (out[i]) > 1e-5f) last = i;
+        CHECK (last > 24000 && frames + 24000 >= last && frames < 3 * last);
+    }
+}
+
 int main()
 {
     if (! hdslave_inner_clap_entry.init ("hold_test"))
@@ -680,6 +882,18 @@ int main()
     const int before5 = failures;
     testPageReportRetry();
     std::printf ("page report  %s\n", failures > before5 ? "FAILED" : "ok");
+    const int before6 = failures;
+    testLeaveBounce();
+    std::printf ("leave bounce %s\n", failures > before6 ? "FAILED" : "ok");
+    const int before7 = failures;
+    testHostValueStands();
+    std::printf ("host's value %s\n", failures > before7 ? "FAILED" : "ok");
+    const int before8 = failures;
+    testScreenText();
+    std::printf ("page's text  %s\n", failures > before8 ? "FAILED" : "ok");
+    const int before9 = failures;
+    testTail();
+    std::printf ("tail         %s\n", failures > before9 ? "FAILED" : "ok");
     hdslave_inner_clap_entry.deinit();
     std::printf ("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

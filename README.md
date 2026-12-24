@@ -608,12 +608,13 @@ Unit binary SHA-256 values
 
 With a sp16plugins checkout at `$KIT` and its unit checker built, run the following checks.
 Run the first command in the toolchain container with the kit mounted, and the last two
-on the desktop. The ZIP installs only the instrument and its documentation.
+on the desktop. The contents of the ZIP, `Mystik.clap` and the `Mystik` folder with the guide and
+licences, are dragged into the stick's `Plugins` folder.
 
 ```sh
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$KIT/build-unit/conformance/sp16plugins-check" --unit -j 2 --timeout 1800 build/Mystik-sp16.clap
-tools/package-sp16.sh "$KIT" build/Mystik-sp16.clap build/Mystik-0.4.1-sp16.17.zip
-"$KIT/build/conformance/sp16plugins-check" --zip build/Mystik-0.4.1-sp16.17.zip
+tools/package-sp16.sh "$KIT" build/Mystik-sp16.clap build/Mystik-0.4.3-sp16.1-SP-16.zip
+"$KIT/build/conformance/sp16plugins-check" --zip build/Mystik-0.4.3-sp16.1-SP-16.zip
 ```
 
 For the Linux desktop host, `make sp16-preview` builds the same interface for the

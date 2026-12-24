@@ -1,9 +1,12 @@
 # hdslave Mystik for SP-16
 
-**0.4.1-sp16.17** · Hand drum, complex oscillator and six-mode sequencer
+**0.4.3-sp16.1** · Hand drum, complex oscillator and six-mode sequencer
 
-Unzip the SP-16 package at the root of your plug-in USB stick. The instrument lives at
-`Plugins/Mystik.clap`. In DriftOS, load **hdslave Mystik** on a plug-in track and open its panel.
+Unzip the download on your computer. On the USB stick you start DriftOS from, open the
+`Plugins` folder (make it at the root of the stick if there is none) and drag `Mystik.clap` and
+the `Mystik` folder into it. If the computer asks, replace the older copies of these two. This
+guide and the licences are in `Mystik/docs/`; the older `PluginDocs/hdslave Mystik-docs/` can be
+deleted. In DriftOS, load **hdslave Mystik** on a plug-in track and open its panel.
 Use the host preset browser for the 15 factory sounds and your own saved patches.
 
 ## First groove
